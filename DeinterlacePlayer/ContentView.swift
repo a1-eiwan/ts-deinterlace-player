@@ -9,28 +9,29 @@ struct ContentView: View {
     @State private var scopedURL: URL?
     /// シークバー操作中の一時値（nil = 操作していない）
     @State private var scrubValue: Double?
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private static let bookmarkKey = "lastFileBookmark"
 
-    var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                MPVPlayerView(state: player, initialURL: nil)
-                if player.isBuffering {
-                    ProgressView()
-                        .controlSize(.large)
-                }
-                if currentFileName == nil {
-                    Text("TSファイルを選択してください")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black)
-            .overlay(alignment: .topLeading) { debugOverlay }
+    /// iPhone 横向き（縦方向が compact）では映像を全画面にし、
+    /// コントロールを下部にオーバーレイする。
+    private var isLandscapePhone: Bool { verticalSizeClass == .compact }
 
-            controls
-                .padding()
+    var body: some View {
+        // 縦・横でビュー構造を変えると SwiftUI が MPVViewController を
+        // 作り直し、回転のたびに再生がリセットされる恐れがある。
+        // 構造は一本化し、コントロールは常時下部オーバーレイにする
+        // （縦向きでは映像のレターボックス黒帯の上に乗る）。
+        ZStack {
+            videoView
+                .ignoresSafeArea()
+            VStack(spacing: 0) {
+                Spacer()
+                controls
+                    .padding(.horizontal)
+                    .padding(.vertical, isLandscapePhone ? 8 : 16)
+                    .background(Color.black.opacity(0.55))
+            }
         }
         .preferredColorScheme(.dark)
         .fileImporter(
@@ -59,6 +60,23 @@ struct ContentView: View {
             }
         }
         return types
+    }
+
+    private var videoView: some View {
+        ZStack {
+            MPVPlayerView(state: player, initialURL: nil)
+            if player.isBuffering {
+                ProgressView()
+                    .controlSize(.large)
+            }
+            if currentFileName == nil {
+                Text("TSファイルを選択してください")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+        .overlay(alignment: .topLeading) { debugOverlay }
     }
 
     private var controls: some View {

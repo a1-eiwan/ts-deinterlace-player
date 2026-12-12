@@ -24,6 +24,13 @@ final class MPVViewController: UIViewController {
 
     var playUrl: URL?
 
+    // 縦・横両対応（端末回転に追従）
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        [.portrait, .landscapeLeft, .landscapeRight]
+    }
+
+    override var shouldAutorotate: Bool { true }
+
     // 観測するプロパティ
     private let observedProperties: [(String, mpv_format)] = [
         ("time-pos", MPV_FORMAT_DOUBLE),
