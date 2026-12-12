@@ -1,0 +1,54 @@
+name: DeinterlacePlayer
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    # ピン留め: 2026-12-12 時点の main HEAD。
+    # 更新時は動作確認してから revision を上げること。
+    revision: d9194243bdc68b87d8989376ab52aee7da6c8e0b
+
+targets:
+  DeinterlacePlayer:
+    type: application
+    platform: iOS
+    sources:
+      - DeinterlacePlayer
+    dependencies:
+      # LGPL版プロダクト（GPL版は MPVKit-GPL。SMB不要なのでLGPLでよい）
+      - package: MPVKit
+        product: MPVKit
+    info:
+      path: DeinterlacePlayer/Info.plist
+      properties:
+        CFBundleDisplayName: DeinterlacePlayer
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # FilesアプリからTSを開けるようにする（任意）
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: MPEG-TS
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.mpeg-2-transport-stream
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.DeinterlacePlayer
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""

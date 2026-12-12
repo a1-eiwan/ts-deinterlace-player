@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- XcodeGen が project.yml の info.properties から生成する。
+     このファイルは生成先として置いてあるだけ（手編集しても上書きされる）。 -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>DeinterlacePlayer</string>
+</dict>
+</plist>
