@@ -9,6 +9,8 @@ struct ContentView: View {
     @State private var scopedURL: URL?
     /// シークバー操作中の一時値（nil = 操作していない）
     @State private var scrubValue: Double?
+    /// コントロールオーバーレイの表示状態（映像部分タップでトグル）
+    @State private var controlsVisible = true
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private static let bookmarkKey = "lastFileBookmark"
@@ -25,6 +27,15 @@ struct ContentView: View {
         ZStack {
             videoView
                 .ignoresSafeArea()
+                // 映像部分（コントロール以外の領域）タップでUI表示をトグル。
+                // コントロールは上のレイヤーでヒットテストを吸収するため、
+                // ボタンやシークバー操作では発火しない。
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        controlsVisible.toggle()
+                    }
+                }
             VStack(spacing: 0) {
                 Spacer()
                 controls
@@ -32,7 +43,12 @@ struct ContentView: View {
                     .padding(.vertical, isLandscapePhone ? 8 : 16)
                     .background(Color.black.opacity(0.55))
             }
+            // 非表示時もビュー構造は維持し（MPVViewController再生成回避）、
+            // 透明化＋ヒットテスト無効化で全画面タップを受け付ける。
+            .opacity(controlsVisible ? 1 : 0)
+            .allowsHitTesting(controlsVisible)
         }
+        .statusBarHidden(!controlsVisible)
         .preferredColorScheme(.dark)
         .fileImporter(
             isPresented: $showingPicker,
@@ -76,7 +92,11 @@ struct ContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
-        .overlay(alignment: .topLeading) { debugOverlay }
+        .overlay(alignment: .topLeading) {
+            debugOverlay
+                .opacity(controlsVisible ? 1 : 0)
+                .allowsHitTesting(false)
+        }
     }
 
     private var controls: some View {

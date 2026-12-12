@@ -26,6 +26,10 @@ targets:
       path: DeinterlacePlayer/Info.plist
       properties:
         CFBundleDisplayName: DeinterlacePlayer
+        # これが無いと生成Info.plistにバージョンが入らず 1.0/1 になる。
+        # ビルド設定の変数展開で MARKETING_VERSION 等を反映する。
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # ローンチ画面が無いと iOS が互換モード扱いにし、画面回転が
         # 縦向きに制限される場合がある。空の UILaunchScreen で有効化する。
         UILaunchScreen: {}
@@ -56,8 +60,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.DeinterlacePlayer
-        MARKETING_VERSION: "0.1.1"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.1.2"
+        CURRENT_PROJECT_VERSION: "3"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
