@@ -47,8 +47,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.qtgmcverify
-        MARKETING_VERSION: "0.8.0"
-        CURRENT_PROJECT_VERSION: "11"
+        MARKETING_VERSION: "0.8.1"
+        CURRENT_PROJECT_VERSION: "12"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1,2"

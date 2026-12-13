@@ -168,6 +168,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private var videoFps = 29.97
     private var syncRepeatCount = 0
     private var syncDropCount = 0
+    // v0.8.1 pts discontinuity diagnostics (guarded by statsLock):
+    // count of absorbed pts jumps and the most recent jump size.
+    private var ptsJumpCount = 0
+    private var lastPtsJumpMs = 0.0
     private var lastDisplayedPts: Double?
 
     // TS producer state. A background queue decodes ahead into a
@@ -361,6 +365,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         loopCount = 0
         syncRepeatCount = 0
         syncDropCount = 0
+        ptsJumpCount = 0
+        lastPtsJumpMs = 0
         recentDrawTimes = []
         drawCount = 0
         waitFailCount = 0
@@ -509,6 +515,35 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         var epochEnd = 0.0 // max normalized end pts seen so far
         var firstEpoch = true
         var synthFramePts = 0.0 // fallback timeline when pts missing
+        // Raw pts of the first video frame of an epoch, kept
+        // across epochs so a loop restart continues exactly at
+        // the previous epoch's end. Using the container start
+        // time instead left a gap of (firstVideoPts - startTime)
+        // at every loop, which the pacing logic absorbed as
+        // ~4 extra field repeats per 5 s bundled clip (the
+        // ~0.8 repeats/s seen in v0.8.0; the repeat counter
+        // itself was correct, as the real-file run showed).
+        var epochFirstRawVideoPts: Double?
+        // Pts discontinuity absorption (v0.8.1): broadcast TS
+        // splices (programme -> sponsor screen / CM) can jump
+        // the pts timeline. Per stream, when the raw pts delta
+        // deviates from the expected frame/chunk duration by
+        // more than the threshold, a cumulative offset absorbs
+        // the jump immediately so the normalized timeline stays
+        // monotonic and continuous, instead of the pacing logic
+        // chasing the jump with repeats/drops for seconds.
+        // Smaller deviations (dropped frames, jitter) are left
+        // to the existing pacing. Trade-off: a genuine gap in
+        // only one stream is also absorbed, which can shift
+        // that stream against the other; splices normally jump
+        // both streams together, and each stream absorbing its
+        // own jump keeps A/V sync in that case.
+        let jumpThreshold = 0.12 // seconds of deviation
+        var videoJumpOffset = 0.0
+        var audioJumpOffset = 0.0
+        var lastRawVideoPts: Double?
+        var lastRawAudioPts: Double?
+        var lastAudioDuration = 0.0
         while producerIsCurrent(generation) {
             let decoder = TSDecoder(path: path)
             do {
@@ -525,9 +560,12 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 if firstEpoch {
                     epochBase = 0
                     epochEnd = info.startSeconds
-                } else {
+                } else if let firstRaw = epochFirstRawVideoPts {
                     // Continue the timeline at the previous
-                    // epoch's end.
+                    // epoch's end, anchored on the first video
+                    // frame's raw pts (see epochFirstRawVideoPts).
+                    epochBase = epochEnd - firstRaw
+                } else {
                     epochBase = epochEnd - info.startSeconds
                 }
                 DispatchQueue.main.async { [weak self] in
@@ -542,11 +580,32 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             }
             firstEpoch = false
             let base = epochBase
+            // Discontinuity state is per epoch: the loop restart
+            // itself is handled by epochBase, not counted as a
+            // jump, and jump offsets reset so they are not
+            // applied twice (epochEnd already includes them).
+            videoJumpOffset = 0
+            audioJumpOffset = 0
+            lastRawVideoPts = nil
+            lastRawAudioPts = nil
+            lastAudioDuration = 0
             decoder.onAudioChunk = { [weak self] chunk in
                 guard let self = self else { return }
                 var normalized = chunk
                 if normalized.pts.isFinite {
-                    normalized.pts += base
+                    let rawPts = normalized.pts
+                    if let lastRaw = lastRawAudioPts,
+                       lastAudioDuration > 0 {
+                        let deviation = (rawPts - lastRaw)
+                            - lastAudioDuration
+                        if abs(deviation) > jumpThreshold {
+                            audioJumpOffset -= deviation
+                            self.recordPtsJump(ms: deviation * 1000.0)
+                        }
+                    }
+                    lastRawAudioPts = rawPts
+                    lastAudioDuration = chunk.duration
+                    normalized.pts = rawPts + base + audioJumpOffset
                     epochEnd = max(epochEnd,
                                    normalized.pts + chunk.duration)
                 }
@@ -580,7 +639,21 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 statsLock.unlock()
                 var frame = decoded.frame
                 if frame.pts.isFinite {
-                    frame.pts += base
+                    let rawPts = frame.pts
+                    if epochFirstRawVideoPts == nil
+                        || lastRawVideoPts == nil {
+                        epochFirstRawVideoPts = rawPts
+                    }
+                    if let lastRaw = lastRawVideoPts {
+                        let deviation = (rawPts - lastRaw)
+                            - frameDuration
+                        if abs(deviation) > jumpThreshold {
+                            videoJumpOffset -= deviation
+                            recordPtsJump(ms: deviation * 1000.0)
+                        }
+                    }
+                    lastRawVideoPts = rawPts
+                    frame.pts = rawPts + base + videoJumpOffset
                     synthFramePts = frame.pts + frameDuration
                 } else {
                     // No pts in the stream: synthesize a timeline
@@ -601,6 +674,14 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 statsLock.unlock()
             }
         }
+    }
+
+    /// Record one absorbed pts jump for the stats line (v0.8.1).
+    private func recordPtsJump(ms: Double) {
+        statsLock.lock()
+        ptsJumpCount += 1
+        lastPtsJumpMs = ms
+        statsLock.unlock()
     }
 
     private var fieldDuration: Double {
@@ -722,6 +803,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let waitFails = waitFailCount
         let syncRepeats = syncRepeatCount
         let syncDrops = syncDropCount
+        let ptsJumps = ptsJumpCount
+        let lastJumpMs = lastPtsJumpMs
         statsLock.unlock()
         func avgMax(_ values: [Double]) -> (Double, Double) {
             guard !values.isEmpty else { return (0, 0) }
@@ -793,8 +876,9 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         if source != .synthetic {
             lines.append(String(
                 format: "デコードCPU %.2f/%.2fms/フレーム"
-                    + " 供給不足%d ループ%d",
-                decodeAvg, decodeMax, underruns, loops))
+                    + " 供給不足%d ループ%d pts跳び%d回/直近%+.0fms",
+                decodeAvg, decodeMax, underruns, loops,
+                ptsJumps, lastJumpMs))
         }
         lines.append(String(
             format: "thermal %@ 診断 draw%d inFlight失敗%d",
@@ -1553,7 +1637,7 @@ struct PipelineView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("連続再生パイプライン v0.8.0")
+                Text("連続再生パイプライン v0.8.1")
                     .font(.headline)
                 Spacer()
                 Button("閉じる") {
