@@ -59,15 +59,31 @@ struct SMBEntry: Identifiable {
     let name: String
     let isDirectory: Bool
     let size: Int64
+    let modified: Date?
     var id: String { name }
+}
+
+/// ファイル一覧のソートキー
+enum SMBSortKey: String, CaseIterable {
+    case name
+    case date
+    case size
+
+    var label: String {
+        switch self {
+        case .name: return "名前"
+        case .date: return "日付"
+        case .size: return "サイズ"
+        }
+    }
 }
 
 /// SMBブラウズ画面。
 /// 一覧取得は AMSMB2（libsmb2）、再生は mpv の smb://（libsmbclient）。
 /// どちらも再生コアの外側で、ブラウズ中は映像処理に触れない。
 struct SMBBrowserView: View {
-    /// ファイル選択時: (再生URL, レジュームキー, 表示名)
-    var onSelect: (URL, String, String) -> Void
+    /// ファイル選択時: (表示中フォルダのファイル列＝プレイリスト, 選択位置)
+    var onSelect: ([PlaylistItem], Int) -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var config = SMBConfig.load()
@@ -77,6 +93,10 @@ struct SMBBrowserView: View {
     @State private var entries: [SMBEntry] = []
     @State private var pathStack: [String] = []
     @State private var isLoading = false
+    /// 表示中フォルダ内の名前検索（部分一致、再帰検索はしない）
+    @State private var searchText = ""
+    @State private var sortKey: SMBSortKey = .name
+    @State private var sortAscending = true
     @State private var errorMessage: String?
     @State private var showingConfig = false
 
@@ -178,20 +198,125 @@ struct SMBBrowserView: View {
         }
     }
 
+    /// 検索・ソート適用後の表示列。フォルダは常に先頭に置く。
+    private var displayedEntries: [SMBEntry] {
+        let filtered: [SMBEntry]
+        if searchText.isEmpty {
+            filtered = entries
+        } else {
+            filtered = entries.filter {
+                $0.name.localizedCaseInsensitiveContains(searchText)
+            }
+        }
+        return filtered.sorted { a, b in
+            if a.isDirectory != b.isDirectory { return a.isDirectory }
+            let order: ComparisonResult
+            switch sortKey {
+            case .name:
+                order = a.name.localizedStandardCompare(b.name)
+            case .date:
+                let da = a.modified ?? Date.distantPast
+                let db = b.modified ?? Date.distantPast
+                order = da == db ? .orderedSame : (da < db ? .orderedAscending : .orderedDescending)
+            case .size:
+                order = a.size == b.size ? .orderedSame : (a.size < b.size ? .orderedAscending : .orderedDescending)
+            }
+            if order == .orderedSame {
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
+            return sortAscending ? order == .orderedAscending : order == .orderedDescending
+        }
+    }
+
     private var fileList: some View {
+        VStack(spacing: 0) {
+            searchSortBar
+            entryList
+        }
+    }
+
+    /// 検索欄＋ソートボタン（SwiftUI Menu は使わず通常 Button）。
+    /// 同じキーを再タップで昇順/降順を切り替える。
+    private var searchSortBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("このフォルダ内を検索", text: $searchText)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("検索をクリア")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                Color(red: 0.16, green: 0.16, blue: 0.16),
+                in: RoundedRectangle(cornerRadius: 9)
+            )
+
+            HStack(spacing: 8) {
+                ForEach(SMBSortKey.allCases, id: \.rawValue) { key in
+                    Button {
+                        if sortKey == key {
+                            sortAscending.toggle()
+                        } else {
+                            sortKey = key
+                            // 名前は昇順、日付/サイズは降順（新しい/大きい順）を初期値に
+                            sortAscending = key == .name
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(key.label)
+                            if sortKey == key {
+                                Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
+                                    .font(.caption2)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            sortKey == key
+                                ? Color.accentColor.opacity(0.35)
+                                : Color(red: 0.16, green: 0.16, blue: 0.16),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                Text("\(displayedEntries.count)件")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+    }
+
+    private var entryList: some View {
         List {
             if !pathStack.isEmpty {
                 Button {
                     pathStack.removeLast()
+                    searchText = ""
                     Task { await loadDirectory() }
                 } label: {
                     Label("上のフォルダへ", systemImage: "arrow.up.left")
                 }
             }
-            ForEach(entries) { entry in
+            ForEach(displayedEntries) { entry in
                 Button {
                     if entry.isDirectory {
                         pathStack.append(entry.name)
+                        searchText = ""
                         Task { await loadDirectory() }
                     } else {
                         selectFile(entry)
@@ -281,15 +406,13 @@ struct SMBBrowserView: View {
                 else { return nil }
                 let type = item[.fileResourceTypeKey] as? URLFileResourceType
                 let size = (item[.fileSizeKey] as? Int64) ?? 0
+                let modified = item[.contentModificationDateKey] as? Date
                 return SMBEntry(
                     name: name,
                     isDirectory: type == .directory,
-                    size: size
+                    size: size,
+                    modified: modified
                 )
-            }
-            .sorted {
-                if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
         } catch {
             errorMessage = "フォルダを開けませんでした: \(error.localizedDescription)"
@@ -298,12 +421,25 @@ struct SMBBrowserView: View {
 
     private func selectFile(_ entry: SMBEntry) {
         guard let share = connectedShare else { return }
-        let path = currentPath.isEmpty ? entry.name : currentPath + "/" + entry.name
-        guard let url = config.playbackURL(share: share, path: path) else {
+        // プレイリストは表示中フォルダのファイル列（検索・ソート適用後の表示順）
+        let files = displayedEntries.filter { !$0.isDirectory }
+        var items: [PlaylistItem] = []
+        var selectedIndex = 0
+        for file in files {
+            let path = currentPath.isEmpty ? file.name : currentPath + "/" + file.name
+            guard let url = config.playbackURL(share: share, path: path) else { continue }
+            if file.name == entry.name { selectedIndex = items.count }
+            items.append(PlaylistItem(
+                url: url,
+                identity: config.identity(share: share, path: path),
+                name: file.name
+            ))
+        }
+        guard !items.isEmpty else {
             errorMessage = "再生URLを組み立てられませんでした"
             return
         }
-        onSelect(url, config.identity(share: share, path: path), entry.name)
+        onSelect(items, selectedIndex)
         dismiss()
     }
 
@@ -313,6 +449,7 @@ struct SMBBrowserView: View {
         shares = []
         entries = []
         pathStack = []
+        searchText = ""
     }
 
     private func formatSize(_ bytes: Int64) -> String {

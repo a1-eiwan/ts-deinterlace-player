@@ -89,6 +89,10 @@ final class AppSettings: ObservableObject {
     @Published var debugOverlayEnabled: Bool {
         didSet { defaults.set(debugOverlayEnabled, forKey: Keys.debug) }
     }
+    /// 同一フォルダ内の次ファイルへ自動遷移するか（連続再生）
+    @Published var continuousPlayback: Bool {
+        didSet { defaults.set(continuousPlayback, forKey: Keys.continuous) }
+    }
 
     private let defaults = UserDefaults.standard
 
@@ -97,6 +101,7 @@ final class AppSettings: ObservableObject {
         static let fieldRate = "settings.defaultFieldRate"
         static let resume = "settings.resumeEnabled"
         static let debug = "settings.debugOverlay"
+        static let continuous = "settings.continuousPlayback"
     }
 
     init() {
@@ -107,6 +112,7 @@ final class AppSettings: ObservableObject {
         defaultFieldRate = defaults.object(forKey: Keys.fieldRate) as? Bool ?? true
         resumeEnabled = defaults.object(forKey: Keys.resume) as? Bool ?? true
         debugOverlayEnabled = defaults.object(forKey: Keys.debug) as? Bool ?? true
+        continuousPlayback = defaults.object(forKey: Keys.continuous) as? Bool ?? true
     }
 }
 
@@ -134,9 +140,10 @@ struct SettingsView: View {
                 Section("再生") {
                     Toggle("レジューム再生（続きから再生）", isOn: $settings.resumeEnabled)
                     Toggle("デバッグ表示（vf-fps等）", isOn: $settings.debugOverlayEnabled)
+                    Toggle("連続再生（次のファイルへ自動遷移）", isOn: $settings.continuousPlayback)
                 }
                 Section {
-                    Text("バージョン 0.2.2")
+                    Text("バージョン 0.3.0")
                         .foregroundStyle(.secondary)
                 }
             }

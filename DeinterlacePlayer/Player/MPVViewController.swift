@@ -44,6 +44,8 @@ final class MPVViewController: UIViewController {
         ("decoder-frame-drop-count", MPV_FORMAT_INT64),
         ("volume", MPV_FORMAT_DOUBLE),
         ("speed", MPV_FORMAT_DOUBLE),
+        // 終端到達（連続再生の次ファイル遷移判定用。観測のみで再生設定は不変）
+        ("eof-reached", MPV_FORMAT_FLAG),
     ]
 
     override func viewDidLoad() {

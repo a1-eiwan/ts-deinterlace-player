@@ -9,6 +9,8 @@ final class PlayerState: ObservableObject, MPVPlayerDelegate {
     @Published var duration: Double = 0
     @Published var volume: Double = 100
     @Published var speed: Double = 1.0
+    /// 終端到達（keep-open のまま止まった状態）。連続再生の遷移判定用。
+    @Published var eofReached = false
     // デバッグ表示用
     @Published var estimatedVfFps: Double = 0
     @Published var frameDropCount: Int64 = 0
@@ -55,6 +57,8 @@ final class PlayerState: ObservableObject, MPVPlayerDelegate {
             volume = (data as? Double) ?? volume
         case "speed":
             speed = (data as? Double) ?? speed
+        case "eof-reached":
+            eofReached = (data as? Bool) ?? eofReached
         case "estimated-vf-fps":
             estimatedVfFps = (data as? Double) ?? estimatedVfFps
         case "frame-drop-count":

@@ -23,6 +23,11 @@ struct ContentView: View {
     @State private var showingPicker = false
     @State private var showingSMB = false
     @State private var showingSettings = false
+    @State private var showingHistory = false
+    /// プレイリスト（同一フォルダ内のファイル列）と現在位置。
+    /// 連続再生・次へ/前へはこの列の中で遷移する。
+    @State private var playlist: [PlaylistItem] = []
+    @State private var playlistIndex = 0
     @State private var currentFileName: String?
     /// レジューム保存用キー（認証情報を含まない識別子）
     @State private var currentIdentity: String?
@@ -64,8 +69,11 @@ struct ContentView: View {
 
     /// ファイルピッカー/SMB/設定のいずれかが表示中か（自動非表示判定用）
     private var anySheetShowing: Bool {
-        showingPicker || showingSMB || showingSettings
+        showingPicker || showingSMB || showingSettings || showingHistory
     }
+
+    private var hasPrevious: Bool { playlistIndex > 0 }
+    private var hasNext: Bool { playlistIndex + 1 < playlist.count }
 
     var body: some View {
         // 縦・横でビュー構造を変えると SwiftUI が MPVViewController を
@@ -170,6 +178,7 @@ struct ContentView: View {
                 didApplyDefaults = true
                 method = settings.defaultMethod
                 fieldRate = settings.defaultFieldRate
+                migrateBookmarkToHistory()
             }
         }
         .onChange(of: player.timePos) { _, _ in
@@ -213,6 +222,9 @@ struct ContentView: View {
             fieldRate = newValue
             applyVF()
         }
+        .onChange(of: player.eofReached) { _, reached in
+            if reached { handleEOF() }
+        }
         .fileImporter(
             isPresented: $showingPicker,
             allowedContentTypes: Self.allowedTypes,
@@ -228,8 +240,13 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingSMB) {
-            SMBBrowserView { url, identity, name in
-                openRemote(url: url, identity: identity, name: name)
+            SMBBrowserView { items, index in
+                openPlaylist(items, index: index)
+            }
+        }
+        .sheet(isPresented: $showingHistory) {
+            HistoryView { entry in
+                openHistory(entry)
             }
         }
         .sheet(isPresented: $showingSettings) {
@@ -316,15 +333,22 @@ struct ContentView: View {
                     Label("SMB", systemImage: "network")
                 }
 
-                if hasBookmark {
-                    Button {
-                        openBookmark()
-                    } label: {
-                        Label("前回", systemImage: "clock.arrow.circlepath")
-                    }
+                Button {
+                    showingHistory = true
+                } label: {
+                    Label("履歴", systemImage: "clock.arrow.circlepath")
                 }
 
                 Spacer()
+
+                Button {
+                    playPrevious()
+                } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.title3)
+                }
+                .disabled(!hasPrevious)
+                .accessibilityLabel("前のファイル")
 
                 Button {
                     player.togglePause()
@@ -333,6 +357,15 @@ struct ContentView: View {
                         .font(.title)
                 }
                 .disabled(currentFileName == nil)
+
+                Button {
+                    playNext()
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.title3)
+                }
+                .disabled(!hasNext)
+                .accessibilityLabel("次のファイル")
             }
 
             HStack(spacing: 14) {
@@ -356,6 +389,15 @@ struct ContentView: View {
                 } label: {
                     Label(aspectMode.label, systemImage: "aspectratio")
                 }
+
+                Button {
+                    settings.continuousPlayback.toggle()
+                    showHUD(settings.continuousPlayback ? "連続再生オン" : "連続再生オフ")
+                } label: {
+                    Image(systemName: "repeat")
+                        .foregroundColor(settings.continuousPlayback ? Color.accentColor : Color.gray)
+                }
+                .accessibilityLabel("連続再生切替")
 
                 Button {
                     isLocked = true
@@ -681,6 +723,9 @@ struct ContentView: View {
     }
 
     private func saveResume() {
+        if let identity = currentIdentity {
+            HistoryStore.updateDuration(player.duration, for: identity)
+        }
         guard settings.resumeEnabled, let identity = currentIdentity else { return }
         // 終端付近まで見たら「見終わった」として消す
         if player.duration > 0, player.duration - player.timePos < 30 {
@@ -698,65 +743,164 @@ struct ContentView: View {
         return pos
     }
 
-    // MARK: - File opening
+    // MARK: - File opening / プレイリスト
 
-    private var hasBookmark: Bool {
-        UserDefaults.standard.data(forKey: Self.bookmarkKey) != nil
+    /// プレイリストの index 番目を再生する（SMB選択・次へ/前へ・連続再生の共通経路）。
+    private func openPlaylist(_ items: [PlaylistItem], index: Int) {
+        guard items.indices.contains(index) else { return }
+        playlist = items
+        playlistIndex = index
+        openItem(items[index])
     }
 
-    private func openLocal(url: URL, saveBookmark: Bool) {
-        saveResume()
-        // 前のファイルへのアクセスを解放
-        scopedURL?.stopAccessingSecurityScopedResource()
-
-        let accessing = url.startAccessingSecurityScopedResource()
-        scopedURL = accessing ? url : nil
-        currentFileName = url.lastPathComponent
-        currentIdentity = url.path
-
-        if saveBookmark {
-            // 次回起動時に「前回」から開けるようブックマーク保存
-            if let data = try? url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ) {
-                UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
-            }
-        }
-
-        player.play(url: url, startAt: resumePosition(for: url.path))
-        applyVF()
-        noteUserActivity()
-    }
-
-    private func openRemote(url: URL, identity: String, name: String) {
+    private func openItem(_ item: PlaylistItem) {
         saveResume()
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = nil
-        currentFileName = name
-        currentIdentity = identity
-        player.play(url: url, startAt: resumePosition(for: identity))
+        if item.url.isFileURL {
+            let accessing = item.url.startAccessingSecurityScopedResource()
+            scopedURL = accessing ? item.url : nil
+        }
+        currentFileName = item.name
+        currentIdentity = item.identity
+        HistoryStore.touch(
+            identity: item.identity,
+            name: item.name,
+            isRemote: !item.url.isFileURL,
+            bookmark: item.url.isFileURL ? makeBookmark(item.url) : nil
+        )
+        player.play(url: item.url, startAt: resumePosition(for: item.identity))
         applyVF()
         noteUserActivity()
     }
 
-    private func openBookmark() {
-        guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return }
+    private func playNext() {
+        guard hasNext else { return }
+        openPlaylist(playlist, index: playlistIndex + 1)
+        showHUD("次のファイル")
+    }
+
+    private func playPrevious() {
+        guard hasPrevious else { return }
+        openPlaylist(playlist, index: playlistIndex - 1)
+        showHUD("前のファイル")
+    }
+
+    /// 終端到達時: 見終わったものとしてレジュームを消し、
+    /// 連続再生オンなら同一フォルダの次ファイルへ遷移する。
+    private func handleEOF() {
+        if let identity = currentIdentity {
+            ResumeStore.clear(for: identity)
+        }
+        guard settings.continuousPlayback, hasNext else { return }
+        playNext()
+    }
+
+    private func makeBookmark(_ url: URL) -> Data? {
+        try? url.bookmarkData(
+            options: .minimalBookmark,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+    }
+
+    private func openLocal(url: URL, saveBookmark: Bool) {
+        // 同一フォルダの動画列をプレイリストにする（列挙できなければ単体）。
+        // セキュリティスコープの都合で兄弟ファイルにアクセスできない場合がある。
+        let accessing = url.startAccessingSecurityScopedResource()
+        let items = localSiblings(of: url)
+        if accessing {
+            url.stopAccessingSecurityScopedResource()
+        }
+        if saveBookmark, let data = makeBookmark(url) {
+            UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
+        }
+        if let index = items.firstIndex(where: { $0.identity == url.path }) {
+            openPlaylist(items, index: index)
+        } else {
+            openPlaylist(
+                [PlaylistItem(url: url, identity: url.path, name: url.lastPathComponent)],
+                index: 0
+            )
+        }
+    }
+
+    private func localSiblings(of url: URL) -> [PlaylistItem] {
+        let extensions: Set<String> = ["ts", "m2ts", "mts", "mp4", "mkv", "mov"]
+        let directory = url.deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+        else { return [] }
+        return names
+            .filter { extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .prefix(500)
+            .map { name in
+                let fileURL = directory.appendingPathComponent(name)
+                return PlaylistItem(url: fileURL, identity: fileURL.path, name: name)
+            }
+    }
+
+    /// 履歴から再開する。プレイリストは単体（フォルダ文脈なし）になる。
+    private func openHistory(_ entry: HistoryEntry) {
+        if entry.isRemote {
+            guard let item = remoteItem(for: entry) else {
+                showHUD("再生URLを組み立てられませんでした")
+                return
+            }
+            openPlaylist([item], index: 0)
+        } else if let data = entry.bookmark,
+                  let url = resolveBookmark(data) {
+            openLocal(url: url, saveBookmark: false)
+        } else {
+            let url = URL(fileURLWithPath: entry.identity)
+            openPlaylist(
+                [PlaylistItem(url: url, identity: entry.identity, name: entry.name)],
+                index: 0
+            )
+        }
+    }
+
+    /// identity（smb://host/share/path）から再生URLを再構成する。
+    /// 認証情報は保存済みSMB設定から取る（履歴には保存しない）。
+    private func remoteItem(for entry: HistoryEntry) -> PlaylistItem? {
+        guard let components = URLComponents(string: entry.identity),
+              let host = components.host
+        else { return nil }
+        let parts = components.path.split(separator: "/").map { String($0) }
+        guard parts.count >= 2 else { return nil }
+        var config = SMBConfig.load()
+        config.host = host
+        let share = parts[0]
+        let path = parts.dropFirst().joined(separator: "/")
+        guard let url = config.playbackURL(share: share, path: path) else { return nil }
+        return PlaylistItem(url: url, identity: entry.identity, name: entry.name)
+    }
+
+    private func resolveBookmark(_ data: Data) -> URL? {
         var isStale = false
         // TODO: iOS では .withSecurityScope オプションは使えない（macOS専用）。
         // minimalBookmark で解決した URL に対して startAccessingSecurityScopedResource が
         // 効くかは実機未確認。効かない場合は毎回ピッカーで選ぶ運用になる。
-        guard let url = try? URL(
+        return try? URL(
             resolvingBookmarkData: data,
             options: [],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
-        ) else {
-            print("bookmark resolve failed")
-            return
-        }
-        openLocal(url: url, saveBookmark: isStale)
+        )
+    }
+
+    /// v0.2.2 までの「前回」ブックマークを履歴の先頭へ移行する（初回のみ）。
+    private func migrateBookmarkToHistory() {
+        guard HistoryStore.load().isEmpty,
+              let data = UserDefaults.standard.data(forKey: Self.bookmarkKey),
+              let url = resolveBookmark(data)
+        else { return }
+        HistoryStore.touch(
+            identity: url.path,
+            name: url.lastPathComponent,
+            isRemote: false,
+            bookmark: data
+        )
     }
 
     private func formatTime(_ seconds: Double) -> String {
