@@ -5,11 +5,12 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @State private var showingPicker = false
+    @State private var showingPipeline = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("QTGMC検証 v0.4.0")
+                Text("QTGMC検証 v0.5.0")
                     .font(.title2)
                     .fontWeight(.bold)
                 Text("nnedi3（n32/s32x4/qual1/pscrn2、輝度のみ）のMetal実装の"
@@ -54,6 +55,16 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                 }
 
+                HStack(spacing: 12) {
+                    Button("連続再生パイプライン") {
+                        showingPipeline = true
+                    }
+                    .disabled(model.busy || !model.weightsReady)
+                    Text("（要・重み）")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+
                 if model.busy {
                     ProgressView()
                 }
@@ -74,6 +85,11 @@ struct ContentView: View {
                 }
             }
             .padding()
+        }
+        .sheet(isPresented: $showingPipeline) {
+            if let engine = model.nnediEngine {
+                PipelineView(engine: engine)
+            }
         }
         .fileImporter(isPresented: $showingPicker,
                       allowedContentTypes: [UTType.data],

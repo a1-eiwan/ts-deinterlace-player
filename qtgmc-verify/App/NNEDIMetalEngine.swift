@@ -129,7 +129,7 @@ final class NNEDIMetalEngine {
         }
     }
 
-    private func makeParams(width: Int, fieldHeight: Int) -> Params {
+    func makeParams(width: Int, fieldHeight: Int) -> Params {
         return Params(width: UInt32(width),
                       fieldHeight: UInt32(fieldHeight),
                       xdim: UInt32(config.xdim),
@@ -139,13 +139,13 @@ final class NNEDIMetalEngine {
     }
 
     /// Scratch buffers for the compaction path, sized for one frame.
-    private struct CompactBuffers {
+    struct CompactBuffers {
         let list: MTLBuffer
         let counter: MTLBuffer
         let indirectArgs: MTLBuffer
     }
 
-    private func makeCompactBuffers(width: Int, fieldHeight: Int) throws -> CompactBuffers {
+    func makeCompactBuffers(width: Int, fieldHeight: Int) throws -> CompactBuffers {
         let maxEntries = width * fieldHeight
         guard let list = device.makeBuffer(
             length: maxEntries * MemoryLayout<UInt32>.stride,
@@ -202,7 +202,7 @@ final class NNEDIMetalEngine {
         encoder.endEncoding()
     }
 
-    private func encodeCompact(commandBuffer: MTLCommandBuffer,
+    func encodeCompact(commandBuffer: MTLCommandBuffer,
                                fieldBuffer: MTLBuffer,
                                outputBuffer: MTLBuffer,
                                compact: CompactBuffers,

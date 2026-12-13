@@ -734,3 +734,165 @@ kernel void motionWarpAverage(device const half *cur  [[buffer(0)]],
     float plainNext = float(next[index]);
     outSimple[index] = (plainPrev + 2.0f * c + plainNext) * 0.25f;
 }
+
+// ------------------------------------------------------------------
+// Continuous pipeline prototype (v0.5.0): synthetic interlaced
+// source generated on the GPU (one field per dispatch, top-field
+// first), field expansion for the no-deinterlace mode, float ->
+// half conversion with 1080 -> 1088 padding for the motion stage,
+// and a fullscreen grayscale presentation pass reading a float
+// frame buffer directly.
+// Scene: panning background with large flat areas (so the nnedi
+// prescreener pass rate stays in a realistic range), a flat
+// rectangle, a moving circle, a moving rectangle, a scrolling
+// telop-like bar, and mild per-field noise.
+// Velocities are per field (half the per-frame values of the
+// motion test scene): background (+3,+1), circle (-5,+2),
+// rectangle (+7,-3) px/field.
+// Note: the nnedi kernels assume kept rows are frame lines y=2r.
+// Bottom fields are fed through the same convention, so alternate
+// output frames sit one line high (naive bob jitter). Field-order
+// correct vertical phase is future work; this prototype measures
+// pacing / sustained GPU load / thermals, not phase accuracy.
+
+struct PipelineParams {
+    uint width;
+    uint fieldHeight;
+    uint frameIndex;
+    uint parity; // 0 top field, 1 bottom field
+};
+
+static inline float pipelineHash01(int x, int y, int seed) {
+    uint h = uint(x) * 374761393u;
+    h += uint(y) * 668265263u;
+    h += uint(seed) * 974634211u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h = h ^ (h >> 16);
+    return float(h & 0xffffu) / 65535.0f;
+}
+
+static inline float pipelineTexture(float wx, float wy, float seed) {
+    float v = 110.0f + 45.0f * sin(wx / 37.0f + seed)
+        * cos(wy / 29.0f - seed);
+    v += 28.0f * sin((wx + 2.0f * wy) / 11.0f + 2.0f * seed);
+    v += 18.0f * sin((2.0f * wx - wy) / 5.3f);
+    int cellX = int(floor(wx / 6.0f));
+    int cellY = int(floor(wy / 6.0f));
+    v += (pipelineHash01(cellX, cellY, int(seed)) - 0.5f) * 95.0f;
+    v += 6.0f * sin(wx / 2.7f + wy / 3.9f);
+    return v;
+}
+
+kernel void pipelineGenField(device float *field [[buffer(0)]],
+                             constant PipelineParams &p [[buffer(1)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width || gid.y >= p.fieldHeight) return;
+    float t = float(p.frameIndex);
+    float x = float(gid.x);
+    float y = float(gid.y * 2 + p.parity);
+    // Background pan (+3,+1) px/field, large flat rectangle and a
+    // flat gradient band keep much of the frame prescreener-easy.
+    float wx = x - 3.0f * t;
+    float wy = y - 1.0f * t;
+    float v = pipelineTexture(wx, wy, 1.0f);
+    if (wx > 160.0f && wx < 700.0f && wy > 700.0f && wy < 1020.0f) {
+        v = 150.0f;
+    }
+    if (y < 140.0f) {
+        v = 90.0f + y * 0.5f + 12.0f * sin(x / 240.0f);
+    }
+    // Circle (-5,+2) px/field, wraps around the frame.
+    float cx = fmod(600.0f - 5.0f * t, 2400.0f);
+    if (cx < -300.0f) cx += 2400.0f;
+    float cy = 400.0f + 2.0f * fmod(t, 240.0f);
+    float d1x = x - cx;
+    float d1y = y - cy;
+    if (d1x * d1x + d1y * d1y < 220.0f * 220.0f) {
+        v = pipelineTexture(x + 5.0f * t, y - 2.0f * t, 7.0f) + 30.0f;
+    }
+    // Rectangle (+7,-3) px/field, wraps around the frame.
+    float rx = fmod(1360.0f + 7.0f * t, 2600.0f);
+    if (rx > 2300.0f) rx -= 2600.0f;
+    float ry = 720.0f - 3.0f * fmod(t, 200.0f);
+    if (fabs(x - rx) < 300.0f && fabs(y - ry) < 180.0f) {
+        v = pipelineTexture(x - 7.0f * t, y + 3.0f * t, 13.0f) - 25.0f;
+    }
+    // Scrolling telop-like bar near the bottom.
+    if (y > 980.0f && y < 1040.0f) {
+        float sx = x + 4.0f * t;
+        int cell = int(floor(sx / 28.0f));
+        float on = pipelineHash01(cell, 7, 99) > 0.45f ? 1.0f : 0.0f;
+        float inCell = fmod(sx, 28.0f);
+        v = (on > 0.5f && inCell > 4.0f && inCell < 22.0f
+             && y > 992.0f && y < 1028.0f) ? 235.0f : 40.0f;
+    }
+    // Mild independent noise per field (sigma about 4).
+    float n = pipelineHash01(int(gid.x) * 4, int(gid.y),
+                             5000 + int(p.frameIndex) * 131)
+        + pipelineHash01(int(gid.x) * 4 + 1, int(gid.y),
+                         5000 + int(p.frameIndex) * 131)
+        + pipelineHash01(int(gid.x) * 4 + 2, int(gid.y),
+                         5000 + int(p.frameIndex) * 131)
+        + pipelineHash01(int(gid.x) * 4 + 3, int(gid.y),
+                         5000 + int(p.frameIndex) * 131);
+    v += (n - 2.0f) * 6.9f;
+    field[gid.y * p.width + gid.x] = clamp(v, 0.0f, 255.0f);
+}
+
+// No-deinterlace mode: replicate each field row twice (bob by
+// line doubling) into a 1920x1080 float frame.
+kernel void pipelineExpandField(device const float *field [[buffer(0)]],
+                                device float *frame [[buffer(1)]],
+                                constant PipelineParams &p [[buffer(2)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width || gid.y >= p.fieldHeight * 2) return;
+    frame[gid.y * p.width + gid.x] =
+        field[(gid.y / 2) * p.width + gid.x];
+}
+
+// Float frame 1920x1080 -> half frame 1920x1088 (motion stage
+// internal height), padding rows clamp to the last row.
+kernel void pipelineFloatToHalfPad(device const float *src [[buffer(0)]],
+                                   device half *dst [[buffer(1)]],
+                                   constant PipelineParams &p [[buffer(2)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width || gid.y >= 1088u) return;
+    uint sy = min(gid.y, p.fieldHeight * 2 - 1);
+    dst[gid.y * p.width + gid.x] = half(src[sy * p.width + gid.x]);
+}
+
+struct PipelineRenderParams {
+    uint width;
+    uint height;
+    float2 uvScale;
+    float2 uvOffset;
+};
+
+struct PipelineVertexOut {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PipelineVertexOut pipelineVertex(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f),
+                      float2(-1.0f, 3.0f) };
+    PipelineVertexOut out;
+    out.position = float4(pos[vid], 0.0f, 1.0f);
+    out.uv = pos[vid] * 0.5f + 0.5f;
+    return out;
+}
+
+fragment float4 pipelineFragment(PipelineVertexOut in [[stage_in]],
+                                 device const float *frame [[buffer(0)]],
+                                 constant PipelineRenderParams &p
+                                     [[buffer(1)]]) {
+    float2 uv = in.uv * p.uvScale + p.uvOffset;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
+        return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    uint x = min(uint(uv.x * float(p.width)), p.width - 1);
+    // uv.y = 0 at the bottom of the drawable; frame row 0 is top.
+    uint y = min(uint((1.0f - uv.y) * float(p.height)), p.height - 1);
+    float v = clamp(frame[y * p.width + x] / 255.0f, 0.0f, 1.0f);
+    return float4(v, v, v, 1.0f);
+}

@@ -17,6 +17,7 @@ final class AppModel: ObservableObject {
 @Published var previewCaption: String = "合成チャート解除結果（960x540）"
 
 private var engine: NNEDIMetalEngine? = nil
+    var nnediEngine: NNEDIMetalEngine? { engine }
 private var motionEngine: MotionEngine? = nil
 private var motionFrames: MotionScene.Frames? = nil
 
