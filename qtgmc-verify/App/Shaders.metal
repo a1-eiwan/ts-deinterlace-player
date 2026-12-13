@@ -236,6 +236,256 @@ kernel void nnediPredictList(device const float *field   [[buffer(0)]],
         predict(field, p, predictorW, int(x), int(r));
 }
 
+
+// ---------------------------------------------------------------------
+// Optimized compaction path (v0.4.0). Same algorithm, cheaper execution:
+//  - Pass 1': one thread per 4-pixel group. The prescreener state is
+//    shared by the 4 lanes (FFmpeg's grouping), so the 64x4 prescreener
+//    dot products run once per group instead of 4x redundantly.
+//    Prescreener stays float, so cubic/predictor decisions are
+//    bit-identical to v0.3.0. Cubic uses float4 row loads.
+//  - Pass 2': predictor with compile-time patch 32x4 / nns 32,
+//    patch loaded once per pass (mean/var, then streamed again from
+//    cache), normalized patch values q = (v-mean)/std (valid because
+//    subtract_mean makes every weight row sum to exactly 0), weights
+//    transposed to [k][neuron] half layout streamed as half4, float
+//    accumulators for all 32 neurons. Half weights + float accumulation
+//    was simulated offline against the real weights: max output error
+//    about 0.15 gray levels, mean about 0.01 (half accumulation was
+//    rejected: max error up to 1.8). Interior pixels skip clamping.
+
+kernel void nnediPrescreenCompact4(device const float *field [[buffer(0)]],
+                                   device float *output      [[buffer(1)]],
+                                   device const float *prescreenerW [[buffer(2)]],
+                                   device uint *predictList  [[buffer(5)]],
+                                   device atomic_uint *counter [[buffer(6)]],
+                                   constant NNEDIParams &p   [[buffer(4)]],
+                                   uint gid [[thread_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint groupsX = p.width / 4; // caller guarantees width % 4 == 0
+    uint total = groupsX * p.fieldHeight;
+    bool inRange = gid < total;
+    uint j = inRange ? (gid % groupsX) * 4 : 0;
+    uint r = inRange ? (gid / groupsX) : 0;
+
+    uint needMask = 0;
+    if (inRange) {
+        if (p.pscrnEnabled != 0) {
+            float state[4];
+            bool interior = int(j) >= 6 && j + 10 <= p.width
+                && r >= 1 && r + 2 < p.fieldHeight;
+            for (uint n = 0; n < 4; n++) {
+                float sum = 0.0f;
+                if (interior) {
+                    device const packed_float4 *wp =
+                        (device const packed_float4 *)(prescreenerW + n * 64);
+                    uint k4 = 0;
+                    for (int dr = -1; dr <= 2; dr++) {
+                        device const float *row =
+                            field + uint(int(r) + dr) * p.width + j - 6;
+                        device const packed_float4 *vp =
+                            (device const packed_float4 *)row;
+                        #pragma unroll
+                        for (uint c = 0; c < 4; c++, k4++) {
+                            float4 prod = float4(wp[k4]) * float4(vp[c]);
+                            sum += prod.x + prod.y + prod.z + prod.w;
+                        }
+                    }
+                } else {
+                    uint k = 0;
+                    for (int dr = -1; dr <= 2; dr++) {
+                        for (int dx = -6; dx < 10; dx++, k++) {
+                            sum += prescreenerW[n * 64 + k] *
+                                sampleField(field, p.width, p.fieldHeight,
+                                            int(j) + dx, int(r) + dr);
+                        }
+                    }
+                }
+                state[n] = elliott(sum + prescreenerW[256 + n] + 1e-20f);
+            }
+            // Cubic values for all 4 lanes at once (float4 rows).
+            uint rA = r >= 1 ? r - 1 : 0;
+            uint rC = min(r + 1, p.fieldHeight - 1);
+            uint rD = min(r + 2, p.fieldHeight - 1);
+            float4 a = float4(((device const packed_float4 *)
+                               (field + rA * p.width + j))[0]);
+            float4 b = float4(((device const packed_float4 *)
+                               (field + r * p.width + j))[0]);
+            float4 c = float4(((device const packed_float4 *)
+                               (field + rC * p.width + j))[0]);
+            float4 d = float4(((device const packed_float4 *)
+                               (field + rD * p.width + j))[0]);
+            float4 cubic = (-3.0f * a + 19.0f * b + 19.0f * c - 3.0f * d)
+                * (1.0f / 32.0f);
+            float cubicLane[4] = {cubic.x, cubic.y, cubic.z, cubic.w};
+            #pragma unroll
+            for (uint lane = 0; lane < 4; lane++) {
+                float out = prescreenerW[276 + lane] + 1e-20f;
+                #pragma unroll
+                for (uint i = 0; i < 4; i++) {
+                    out += prescreenerW[260 + lane * 4 + i] * state[i];
+                }
+                if (out > 0.0f) {
+                    output[(2 * r + 1) * p.width + j + lane] =
+                        cubicLane[lane];
+                } else {
+                    needMask |= (1u << lane);
+                }
+            }
+        } else {
+            needMask = 0xfu;
+        }
+    }
+
+    threadgroup atomic_uint localCounter;
+    threadgroup uint blockBase;
+    if (tid == 0) {
+        atomic_store_explicit(&localCounter, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint myCount = popcount(needMask);
+    uint localIndex = 0;
+    if (myCount > 0) {
+        localIndex = atomic_fetch_add_explicit(&localCounter, myCount,
+                                               memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        uint count = atomic_load_explicit(&localCounter,
+                                          memory_order_relaxed);
+        blockBase = atomic_fetch_add_explicit(counter, count,
+                                              memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint slot = 0;
+    #pragma unroll
+    for (uint lane = 0; lane < 4; lane++) {
+        if ((needMask & (1u << lane)) != 0) {
+            predictList[blockBase + localIndex + slot] =
+                (j + lane) | (r << 16);
+            slot++;
+        }
+    }
+}
+
+// Optimized predictor for the default config only (xdim 32, ydim 4,
+// nns 32). predictorHalf: [softmaxT 128x32 half][elliottT 128x32 half]
+// transposed so weights stream sequentially per patch element k.
+// predictorBias: [softmaxBias 32 float][elliottBias 32 float].
+static float predictOpt(device const float *field, constant NNEDIParams &p,
+                        device const half *wHalf,
+                        device const float *bias, int x, int r) {
+    const int x0 = x - 15;
+    const int r0 = r - 1;
+    bool interior = x0 >= 0 && x0 + 32 <= int(p.width)
+        && r0 >= 0 && r0 + 4 <= int(p.fieldHeight);
+
+    float sum = 0.0f, sumSq = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        if (interior) {
+            device const packed_float4 *row =
+                (device const packed_float4 *)
+                (field + uint(r0 + i) * p.width + uint(x0));
+            #pragma unroll
+            for (uint c = 0; c < 8; c++) {
+                float4 v = float4(row[c]);
+                sum += v.x + v.y + v.z + v.w;
+                sumSq += dot(v, v);
+            }
+        } else {
+            for (int j = 0; j < 32; j++) {
+                float v = sampleField(field, p.width, p.fieldHeight,
+                                      x0 + j, r0 + i);
+                sum += v; sumSq += v * v;
+            }
+        }
+    }
+    float mean = sum * (1.0f / 128.0f);
+    float var = sumSq * (1.0f / 128.0f) - mean * mean;
+    float stdDev = 0.0f, scale = 0.0f;
+    if (var >= 1.1920929e-7f) {
+        stdDev = sqrt(var);
+        scale = 1.0f / stdDev;
+    }
+
+    float sm[32];
+    float el[32];
+    #pragma unroll
+    for (uint nn = 0; nn < 32; nn++) { sm[nn] = 0.0f; el[nn] = 0.0f; }
+
+    device const half *smW = wHalf;
+    device const half *elW = wHalf + 128 * 32;
+    uint k = 0;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 32; j++, k++) {
+            float v = interior
+                ? field[uint(r0 + i) * p.width + uint(x0 + j)]
+                : sampleField(field, p.width, p.fieldHeight,
+                              x0 + j, r0 + i);
+            float q = (v - mean) * scale;
+            device const half4 *smRow =
+                (device const half4 *)(smW + k * 32);
+            device const half4 *elRow =
+                (device const half4 *)(elW + k * 32);
+            #pragma unroll
+            for (uint c = 0; c < 8; c++) {
+                float4 sw = float4(smRow[c]);
+                float4 ew = float4(elRow[c]);
+                sm[c * 4 + 0] += q * sw.x;
+                sm[c * 4 + 1] += q * sw.y;
+                sm[c * 4 + 2] += q * sw.z;
+                sm[c * 4 + 3] += q * sw.w;
+                el[c * 4 + 0] += q * ew.x;
+                el[c * 4 + 1] += q * ew.y;
+                el[c * 4 + 2] += q * ew.z;
+                el[c * 4 + 3] += q * ew.w;
+            }
+        }
+    }
+
+    float vsum = 0.0f, wsum = 0.0f;
+    #pragma unroll
+    for (uint nn = 0; nn < 32; nn++) {
+        float s = exp(clamp(sm[nn] + bias[nn] + 1e-20f, -80.0f, 80.0f));
+        float e = elliott(el[nn] + bias[32 + nn] + 1e-20f);
+        vsum += s * e;
+        wsum += s;
+    }
+    if (wsum > 1e-10f) return 5.0f * vsum / wsum * stdDev + mean;
+    return mean;
+}
+
+kernel void nnediPredictListOpt(device const float *field   [[buffer(0)]],
+                                device float *output        [[buffer(1)]],
+                                device const half *predictorHalf [[buffer(3)]],
+                                constant NNEDIParams &p     [[buffer(4)]],
+                                device const uint *predictList [[buffer(5)]],
+                                device const uint *counter  [[buffer(6)]],
+                                device const float *predictorBias [[buffer(7)]],
+                                uint gid [[thread_position_in_grid]]) {
+    if (gid >= counter[0]) return;
+    uint packed = predictList[gid];
+    uint x = packed & 0xffffu;
+    uint r = packed >> 16;
+    output[(2 * r + 1) * p.width + x] =
+        predictOpt(field, p, predictorHalf, predictorBias, int(x), int(r));
+}
+
+// float4 version of copyKeptLines (caller guarantees width % 4 == 0).
+kernel void copyKeptLines4(device const float *field [[buffer(0)]],
+                           device float *output      [[buffer(1)]],
+                           constant NNEDIParams &p   [[buffer(4)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width / 4 || gid.y >= p.fieldHeight) return;
+    uint srcIndex = gid.y * p.width + gid.x * 4;
+    uint dstIndex = (2 * gid.y) * p.width + gid.x * 4;
+    device packed_float4 *dst = (device packed_float4 *)(output + dstIndex);
+    dst[0] = ((device const packed_float4 *)(field + srcIndex))[0];
+}
+
 // Copy kept lines into the output frame (even lines).
 kernel void copyKeptLines(device const float *field [[buffer(0)]],
                           device float *output      [[buffer(1)]],
@@ -296,9 +546,32 @@ static inline int unpackComponent(uint packed, uint shift) {
     return v;
 }
 
+// Optimized motion kernels (v0.4.0). Same search geometry as v0.3.0
+// (block 16x16, radius 8 at 1/4, radius 2 refinement, SAD + lambda
+// penalty, integer vectors), cheaper execution:
+//  - Frames are stored as half (values 0...255, exact for integers);
+//    SAD accumulation stays float. Upload conversion happens outside
+//    the measured GPU time, as frame upload already did in v0.3.0.
+//  - Candidates are visited center-out (Manhattan rings) and SAD
+//    accumulation terminates early once the partial SAD plus penalty
+//    reaches the best cost. Early termination is exact: it cannot
+//    change the winning vector (verified in offline simulation,
+//    identical vectors, about 55% of the samples evaluated).
+//    Full-resolution step stays 1: step 2 subsampling was simulated
+//    and dropped exact-match rate from 98% to about 65%, rejected.
+//  - Interior candidate windows use packed_half4 row loads with no
+//    per-sample clamping; only border windows take the clamped path.
+
+static inline float sampleClampedHalf(device const half *img, uint width,
+                                      uint height, int x, int y) {
+    int cx = clamp(x, 0, int(width) - 1);
+    int cy = clamp(y, 0, int(height) - 1);
+    return float(img[uint(cy) * width + uint(cx)]);
+}
+
 // 2x2 box downsample. Params width/height describe the SOURCE.
-kernel void motionDownsample2x(device const float *src [[buffer(0)]],
-                               device float *dst       [[buffer(1)]],
+kernel void motionDownsample2x(device const half *src [[buffer(0)]],
+                               device half *dst       [[buffer(1)]],
                                constant MotionParams &p [[buffer(2)]],
                                uint2 gid [[thread_position_in_grid]]) {
     uint dstW = p.width / 2;
@@ -306,17 +579,17 @@ kernel void motionDownsample2x(device const float *src [[buffer(0)]],
     if (gid.x >= dstW || gid.y >= dstH) return;
     uint sx = gid.x * 2;
     uint sy = gid.y * 2;
-    float sum = src[sy * p.width + sx]
-              + src[sy * p.width + sx + 1]
-              + src[(sy + 1) * p.width + sx]
-              + src[(sy + 1) * p.width + sx + 1];
-    dst[gid.y * dstW + gid.x] = sum * 0.25f;
+    float sum = float(src[sy * p.width + sx])
+              + float(src[sy * p.width + sx + 1])
+              + float(src[(sy + 1) * p.width + sx])
+              + float(src[(sy + 1) * p.width + sx + 1]);
+    dst[gid.y * dstW + gid.x] = half(sum * 0.25f);
 }
 
 // One thread per 16x16 block. Writes packed vector + best SAD
 // (SAD without the coherence penalty, summed over sampled pixels).
-kernel void motionEstimate(device const float *cur  [[buffer(0)]],
-                           device const float *ref  [[buffer(1)]],
+kernel void motionEstimate(device const half *cur  [[buffer(0)]],
+                           device const half *ref  [[buffer(1)]],
                            device const uint *parentVectors [[buffer(2)]],
                            device uint *outVectors  [[buffer(3)]],
                            device float *outSad     [[buffer(4)]],
@@ -343,26 +616,71 @@ kernel void motionEstimate(device const float *cur  [[buffer(0)]],
     int bestX = centerX;
     int bestY = centerY;
 
-    for (int dy = centerY - radius; dy <= centerY + radius; dy++) {
-        for (int dx = centerX - radius; dx <= centerX + radius; dx++) {
-            float sad = 0.0f;
-            for (uint py = 0; py < 16; py += p.step) {
-                for (uint px = 0; px < 16; px += p.step) {
-                    float a = cur[(uint(originY) + py) * p.width
-                                  + uint(originX) + px];
-                    float b = sampleClamped(ref, p.width, p.height,
-                                            originX + dx + int(px),
-                                            originY + dy + int(py));
-                    sad += fabs(a - b);
+    // Center-out candidate order: Manhattan rings around the predictor.
+    for (int dist = 0; dist <= 2 * radius; dist++) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            int rem = dist - abs(dx);
+            if (rem < 0 || rem > radius) continue;
+            for (int sgn = 0; sgn < 2; sgn++) {
+                int dy = (sgn == 0) ? rem : -rem;
+                if (sgn == 1 && rem == 0) continue;
+                int vx = centerX + dx;
+                int vy = centerY + dy;
+                float penalty = p.lambda * float(dist);
+                if (penalty >= bestCost) continue;
+                int refX = originX + vx;
+                int refY = originY + vy;
+                bool interior = refX >= 0 && refY >= 0
+                    && refX + 16 <= int(p.width)
+                    && refY + 16 <= int(p.height);
+                float sad = 0.0f;
+                bool pruned = false;
+                if (p.step == 1 && interior) {
+                    for (uint py = 0; py < 16; py++) {
+                        device const packed_half4 *curRow =
+                            (device const packed_half4 *)
+                            (cur + uint(originY + int(py)) * p.width
+                             + uint(originX));
+                        device const packed_half4 *refRow =
+                            (device const packed_half4 *)
+                            (ref + uint(refY + int(py)) * p.width
+                             + uint(refX));
+                        #pragma unroll
+                        for (uint c = 0; c < 4; c++) {
+                            float4 diff = fabs(float4(half4(curRow[c]))
+                                               - float4(half4(refRow[c])));
+                            sad += diff.x + diff.y + diff.z + diff.w;
+                        }
+                        if (sad + penalty >= bestCost) {
+                            pruned = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for (uint py = 0; py < 16; py += p.step) {
+                        for (uint px = 0; px < 16; px += p.step) {
+                            float a = float(cur[(uint(originY) + py) * p.width
+                                                + uint(originX) + px]);
+                            float b = interior
+                                ? float(ref[uint(refY + int(py)) * p.width
+                                            + uint(refX + int(px))])
+                                : sampleClampedHalf(ref, p.width, p.height,
+                                                    refX + int(px),
+                                                    refY + int(py));
+                            sad += fabs(a - b);
+                        }
+                        if (sad + penalty >= bestCost) {
+                            pruned = true;
+                            break;
+                        }
+                    }
                 }
-            }
-            float dist = float(abs(dx - centerX) + abs(dy - centerY));
-            float cost = sad + p.lambda * dist;
-            if (cost < bestCost) {
-                bestCost = cost;
-                bestSad = sad;
-                bestX = dx;
-                bestY = dy;
+                if (!pruned && sad + penalty < bestCost) {
+                    bestCost = sad + penalty;
+                    bestSad = sad;
+                    bestX = vx;
+                    bestY = vy;
+                }
             }
         }
     }
@@ -374,9 +692,9 @@ kernel void motionEstimate(device const float *cur  [[buffer(0)]],
 
 // Per-pixel motion-compensated temporal average + plain average.
 // Params width/height are the full frame size, blocksX the block grid.
-kernel void motionWarpAverage(device const float *cur  [[buffer(0)]],
-                              device const float *prev [[buffer(1)]],
-                              device const float *next [[buffer(2)]],
+kernel void motionWarpAverage(device const half *cur  [[buffer(0)]],
+                              device const half *prev [[buffer(1)]],
+                              device const half *next [[buffer(2)]],
                               device const uint *vecPrev [[buffer(3)]],
                               device const uint *vecNext [[buffer(4)]],
                               device const float *sadPrev [[buffer(5)]],
@@ -397,11 +715,12 @@ kernel void motionWarpAverage(device const float *cur  [[buffer(0)]],
     int dxNext = unpackComponent(packedNext, 0);
     int dyNext = unpackComponent(packedNext, 16);
 
-    float c = cur[y * p.width + x];
-    float warpedPrev = sampleClamped(prev, p.width, p.height,
-                                     int(x) + dxPrev, int(y) + dyPrev);
-    float warpedNext = sampleClamped(next, p.width, p.height,
-                                     int(x) + dxNext, int(y) + dyNext);
+    uint index = y * p.width + x;
+    float c = float(cur[index]);
+    float warpedPrev = sampleClampedHalf(prev, p.width, p.height,
+                                         int(x) + dxPrev, int(y) + dyPrev);
+    float warpedNext = sampleClampedHalf(next, p.width, p.height,
+                                         int(x) + dxNext, int(y) + dyNext);
 
     // Confidence from final-level SAD (256 sampled pixels at step 1).
     float madPrev = sadPrev[blockIndex] / 256.0f;
@@ -409,10 +728,9 @@ kernel void motionWarpAverage(device const float *cur  [[buffer(0)]],
     float wPrev = clamp(1.0f - madPrev / 25.0f, 0.0f, 1.0f);
     float wNext = clamp(1.0f - madNext / 25.0f, 0.0f, 1.0f);
 
-    uint index = y * p.width + x;
     outMC[index] = (wPrev * warpedPrev + 2.0f * c + wNext * warpedNext)
                  / (wPrev + 2.0f + wNext);
-    float plainPrev = prev[index];
-    float plainNext = next[index];
+    float plainPrev = float(prev[index]);
+    float plainNext = float(next[index]);
     outSimple[index] = (plainPrev + 2.0f * c + plainNext) * 0.25f;
 }

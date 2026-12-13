@@ -1,9 +1,14 @@
 import Foundation
 import Metal
 
-/// Motion estimation prototype (v0.3.0): hierarchical block matching
-/// plus a minimal motion-compensated temporal average, as the next
-/// QTGMC-lite component after nnedi. Luma only, integer-pixel vectors.
+/// Motion estimation prototype (v0.3.0, optimized in v0.4.0):
+/// hierarchical block matching plus a minimal motion-compensated
+/// temporal average, as the next QTGMC-lite component after nnedi.
+/// Luma only, integer-pixel vectors. v0.4.0: frames stored as half,
+/// center-out candidate order with exact early termination of SAD,
+/// packed_half4 row loads for interior windows. Search geometry and
+/// full-resolution step 1 are unchanged (step 2 subsampling was
+/// simulated and rejected: exact-match rate 98% -> about 65%).
 ///
 /// Synthetic scene with known ground-truth motion, generated in-app:
 ///  - background panning at (+6, +2) px/frame, with a large flat
@@ -191,13 +196,14 @@ final class MotionEngine {
             return buffer
         }
         let floatSize = MemoryLayout<Float>.stride
+        let halfSize = MemoryLayout<Float16>.stride
         let uintSize = MemoryLayout<UInt32>.stride
         for level in 0..<3 {
             let w = MotionScene.width >> level
             let h = MotionScene.height >> level
-            curLevels.append(try makeBuffer(w * h, floatSize))
-            prevLevels.append(try makeBuffer(w * h, floatSize))
-            nextLevels.append(try makeBuffer(w * h, floatSize))
+            curLevels.append(try makeBuffer(w * h, halfSize))
+            prevLevels.append(try makeBuffer(w * h, halfSize))
+            nextLevels.append(try makeBuffer(w * h, halfSize))
             let blocks = (w / 16) * (h / 16)
             vecPrevLevels.append(try makeBuffer(blocks, uintSize))
             vecNextLevels.append(try makeBuffer(blocks, uintSize))
@@ -211,10 +217,13 @@ final class MotionEngine {
     }
 
     private func upload(_ pixels: [Float], to buffer: MTLBuffer) {
+        // Frames are stored as half on the GPU (v0.4.0). Conversion
+        // happens here, outside the measured GPU time, as frame
+        // upload already did in v0.3.0.
         let pointer = buffer.contents()
-            .bindMemory(to: Float.self, capacity: pixels.count)
+            .bindMemory(to: Float16.self, capacity: pixels.count)
         for i in 0..<pixels.count {
-            pointer[i] = pixels[i]
+            pointer[i] = Float16(pixels[i])
         }
     }
 

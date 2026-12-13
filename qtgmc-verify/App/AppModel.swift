@@ -20,6 +20,13 @@ private var engine: NNEDIMetalEngine? = nil
 private var motionEngine: MotionEngine? = nil
 private var motionFrames: MotionScene.Frames? = nil
 
+// Session-measured GPU times (ms) so the nnedi benchmark and the
+// motion test can show combined totals with each other's latest
+// values. Nil until measured; v0.3.0 baselines are shown meanwhile.
+private var sessionNNEDIFlatMs: Double? = nil
+private var sessionNNEDI20Ms: Double? = nil
+private var sessionMotionFullMs: Double? = nil
+
 static let weightsURLString =
 "https://github.com/dubhater/vapoursynth-nnedi3/raw/master/src/nnedi3_weights.bin"
 static let expectedBytes = 13_574_928
@@ -158,7 +165,9 @@ private struct GoldenResult {
 }
 
 private func checkGolden(engine: NNEDIMetalEngine,
-                         mode: NNEDIMetalEngine.Mode) throws -> GoldenResult {
+                         mode: NNEDIMetalEngine.Mode,
+                         sampleTolerance: Float,
+                         checksumTolerance: Double) throws -> GoldenResult {
     let golden = TestPatterns.goldenField()
     let g = try engine.deinterlace(field: golden, width: 64,
                                    fieldHeight: 32, mode: mode)
@@ -176,8 +185,8 @@ private func checkGolden(engine: NNEDIMetalEngine,
             checksum += Double(g.output[y * 64 + x])
         }
     }
-    let ok = maxErr < 0.05
-        && abs(checksum - TestPatterns.goldenChecksum) < 1.0
+    let ok = maxErr < sampleTolerance
+        && abs(checksum - TestPatterns.goldenChecksum) < checksumTolerance
     return GoldenResult(ok: ok, maxErr: maxErr, checksum: checksum,
                         predictorCount: g.predictorCount)
 }
@@ -195,13 +204,22 @@ func runVerification() {
             let counts = TestPatterns.prescreenerCounts(
                 field: golden, width: 64, fieldHeight: 32,
                 packed: engine.prescreenerPacked)
-            let naiveGolden = try self.checkGolden(engine: engine, mode: .naive)
-            let compactGolden = try self.checkGolden(engine: engine, mode: .compact)
+            // Naive stays strict (float predictor). Compaction uses
+            // half weights + float accumulation (v0.4.0): simulated
+            // max error about 0.15 gray levels, mean about 0.01, so
+            // its tolerance is 0.25 (half of an 8-bit quantization
+            // step) and checksum tolerance 4.0 over 1984 pixels.
+            let naiveGolden = try self.checkGolden(
+                engine: engine, mode: .naive,
+                sampleTolerance: 0.05, checksumTolerance: 1.0)
+            let compactGolden = try self.checkGolden(
+                engine: engine, mode: .compact,
+                sampleTolerance: 0.25, checksumTolerance: 4.0)
             lines.append("GoldenVectors照合 素朴版: "
                 + (naiveGolden.ok ? "合格" : "不合格"))
             lines.append("GoldenVectors照合 compaction版: "
                 + (compactGolden.ok ? "合格" : "不合格"))
-            lines.append(String(format: "サンプル最大誤差 素朴 %.4f / compaction %.4f（許容 0.05）",
+            lines.append(String(format: "サンプル最大誤差 素朴 %.4f（許容 0.05）/ compaction %.4f（許容 0.25、half重み化のため）",
                                 Double(naiveGolden.maxErr),
                                 Double(compactGolden.maxErr)))
             lines.append(String(format: "チェックサム 素朴 %.3f / compaction %.3f（期待 %.3f）",
@@ -251,7 +269,7 @@ func runVerification() {
             lines.append(String(format: "RMSE（欠落ライン）素朴 %.3f / compaction %.3f",
                                 rmseOf(naiveResult.output),
                                 rmseOf(compactResult.output)))
-            lines.append(String(format: "両モード出力の最大差: %.4f（0なら完全一致）",
+            lines.append(String(format: "両モード出力の最大差: %.4f（half重み化の微小差、目安0.2以下）",
                                 Double(maxDiff)))
             lines.append(String(format: "prescreener通過率: %.1f%%（predictor %d / 全 %d）",
                                 passRate, chartCounts.1, total))
@@ -278,7 +296,9 @@ func runVerification() {
 // MARK: - Benchmark (1920x540 field -> 1920x1080, both modes, two loads)
 
 private func benchmarkLines(engine: NNEDIMetalEngine, label: String,
-                            gt: [Float], width: Int, height: Int) throws -> [String] {
+                            gt: [Float], width: Int, height: Int,
+                            baselineCompactMs: Double)
+    throws -> (lines: [String], compactAvgMs: Double, passRate: Double) {
     let field = TestPatterns.topField(of: gt, width: width, height: height)
     let fieldHeight = height / 2
     let counts = TestPatterns.prescreenerCounts(
@@ -312,8 +332,13 @@ private func benchmarkLines(engine: NNEDIMetalEngine, label: String,
     if avgByMode.count == 2 && avgByMode[1] > 0 {
         lines.append(String(format: "compactionによる高速化: %.2f倍",
                             avgByMode[0] / avgByMode[1]))
+        lines.append(String(
+            format: "最適化前 v0.3.0 compaction %.2f ms → 今回 %.2f ms（%.2f倍）",
+            baselineCompactMs, avgByMode[1],
+            baselineCompactMs / avgByMode[1]))
     }
-    return lines
+    let compactAvg = avgByMode.count == 2 ? avgByMode[1] : 0
+    return (lines, compactAvg, passRate)
 }
 
 func runBenchmark() {
@@ -327,16 +352,55 @@ func runBenchmark() {
             let height = 1080
             lines.append("1080i相当ベンチ 1920x540→1920x1080、輝度のみ、20回平均")
             lines.append("59.94fps予算: 16.68 ms（色差プレーン分は別途必要）")
+            lines.append("v0.4.0最適化: prescreener共有（4画素グループ）＋"
+                + "half重み転置ストリーム＋float累積")
             lines.append("")
             let chart = TestPatterns.chart(width: width, height: height)
-            lines += try self.benchmarkLines(
+            let high = try self.benchmarkLines(
                 engine: engine, label: "高周波チャート（通過率 高）:",
-                gt: chart, width: width, height: height)
+                gt: chart, width: width, height: height,
+                baselineCompactMs: 20.26)
+            lines += high.lines
             lines.append("")
             let smooth = TestPatterns.smoothChart(width: width, height: height)
-            lines += try self.benchmarkLines(
+            let flat = try self.benchmarkLines(
                 engine: engine, label: "平坦多めチャート（通過率 低、実写寄り）:",
-                gt: smooth, width: width, height: height)
+                gt: smooth, width: width, height: height,
+                baselineCompactMs: 4.70)
+            lines += flat.lines
+
+            // Combined total with motion compensation. The 20% point
+            // is interpolated from the two measured loads; the motion
+            // time is this session's measurement when available,
+            // otherwise the v0.3.0 baseline (labeled as such).
+            let frameBudget = 1000.0 / 59.94
+            var est20 = flat.compactAvgMs
+            let rateDiff = (high.passRate - flat.passRate) / 100.0
+            if rateDiff > 0.01 {
+                let slope = (high.compactAvgMs - flat.compactAvgMs) / rateDiff
+                let intercept = flat.compactAvgMs
+                    - slope * flat.passRate / 100.0
+                est20 = intercept + slope * 0.20
+            }
+            self.sessionNNEDIFlatMs = flat.compactAvgMs
+            self.sessionNNEDI20Ms = est20
+            let motionMs = self.sessionMotionFullMs ?? 8.97
+            let motionSource = self.sessionMotionFullMs != nil
+                ? "今回実測" : "v0.3.0実測"
+            lines.append("")
+            lines.append("動き補償との合計（輝度のみ）:")
+            lines.append(String(
+                format: "通過率%.1f%%実測 %.2f ms ＋ 動き推定＋補償 %.2f ms（%@）＝ %.2f ms（予算の %.1f%%）",
+                flat.passRate, flat.compactAvgMs, motionMs, motionSource,
+                flat.compactAvgMs + motionMs,
+                100.0 * (flat.compactAvgMs + motionMs) / frameBudget))
+            lines.append(String(
+                format: "通過率20%%推定 %.2f ms ＋ 動き推定＋補償 %.2f ms（%@）＝ %.2f ms（予算の %.1f%%）",
+                est20, motionMs, motionSource,
+                est20 + motionMs,
+                100.0 * (est20 + motionMs) / frameBudget))
+            lines.append("参考 v0.3.0合計: 通過率8.5%で13.67 ms（81.9%）、"
+                + "20%推定で18.44 ms（110.5%）")
         } catch {
             lines.append("エラー: \(error)")
         }
@@ -457,6 +521,8 @@ func runMotionTest() {
                 + "（1/4解像度で±8＝実寸±32px、1/2・等倍で±2精密化）、")
             lines.append("SAD＋予測ベクトルからの距離ペナルティ、"
                 + "整数ピクセル精度、輝度のみ")
+            lines.append("v0.4.0最適化: halfフレーム＋中心優先探索＋"
+                + "SAD早期終了（正確）＋half4行ロード")
             lines.append("合成素材: 背景パン(+6,+2)、円(-10,+4)、"
                 + "矩形(+14,-6) px/フレーム、ノイズσ≈8")
             lines.append("真値比較の対象: 単一レイヤー・標準偏差12以上・"
@@ -510,13 +576,26 @@ func runMotionTest() {
             lines.append(String(
                 format: "推定＋補償平均まで 平均 %.2f ms / 最小 %.2f ms（予算の %.1f%%）",
                 full.0, full.1, 100.0 * full.0 / frameBudget))
-            lines.append("nnedi compaction版との合計（輝度のみ）:")
             lines.append(String(
-                format: "通過率8.5%%実測4.70msと合計 %.2f ms（予算の %.1f%%）",
-                full.0 + 4.70, 100.0 * (full.0 + 4.70) / frameBudget))
+                format: "最適化前 v0.3.0 推定のみ9.18 ms / 推定＋補償8.97 ms → 今回 %.2f ms（%.2f倍）",
+                full.0, 8.97 / full.0))
+            self.sessionMotionFullMs = full.0
+            let nnediFlat = self.sessionNNEDIFlatMs ?? 4.70
+            let nnedi20 = self.sessionNNEDI20Ms ?? 9.47
+            let nnediSource = self.sessionNNEDIFlatMs != nil
+                ? "今回実測" : "v0.3.0実測/推定"
+            lines.append("nnedi compaction版との合計（輝度のみ、nnediは"
+                + nnediSource + "）:")
             lines.append(String(
-                format: "通過率20%%推定9.47msと合計 %.2f ms（予算の %.1f%%）",
-                full.0 + 9.47, 100.0 * (full.0 + 9.47) / frameBudget))
+                format: "通過率8.5%%相当 %.2f msと合計 %.2f ms（予算の %.1f%%）",
+                nnediFlat, full.0 + nnediFlat,
+                100.0 * (full.0 + nnediFlat) / frameBudget))
+            lines.append(String(
+                format: "通過率20%%推定 %.2f msと合計 %.2f ms（予算の %.1f%%）",
+                nnedi20, full.0 + nnedi20,
+                100.0 * (full.0 + nnedi20) / frameBudget))
+            lines.append("参考 v0.3.0合計: 通過率8.5%で13.67 ms（81.9%）、"
+                + "20%推定で18.44 ms（110.5%）")
             lines.append("注: 実写素材での推定品質・色差・遮蔽処理は未検証。"
                 + "推定は前後両方向分を含む")
 
