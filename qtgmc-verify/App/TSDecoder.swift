@@ -167,21 +167,22 @@ final class TSDecoder {
     }
 
     func close() {
-        if var pkt = packet {
-            av_packet_free(&pkt)
-            packet = nil
+        // The FFmpeg free/close functions take a pointer to an
+        // optional pointer and set it to NULL; pass the optional
+        // properties directly (an unwrapped local would be
+        // UnsafeMutablePointer<UnsafeMutablePointer<T>>, which does
+        // not convert to the expected optional-pointer type).
+        if packet != nil {
+            av_packet_free(&packet)
         }
-        if var frm = frame {
-            av_frame_free(&frm)
-            frame = nil
+        if frame != nil {
+            av_frame_free(&frame)
         }
-        if var decoder = codecCtx {
-            avcodec_free_context(&decoder)
-            codecCtx = nil
+        if codecCtx != nil {
+            avcodec_free_context(&codecCtx)
         }
-        if var format = formatCtx {
-            avformat_close_input(&format)
-            formatCtx = nil
+        if formatCtx != nil {
+            avformat_close_input(&formatCtx)
         }
         videoIndex = -1
     }

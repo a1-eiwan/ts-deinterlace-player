@@ -1022,7 +1022,7 @@ struct PipelineView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("連続再生パイプライン v0.6.0")
+                Text("連続再生パイプライン v0.6.1")
                     .font(.headline)
                 Spacer()
                 Button("閉じる") {
