@@ -11,6 +11,10 @@ packages:
     # ピン留め: 2026-12-12 時点の main HEAD。
     # 更新時は動作確認してから revision を上げること。
     revision: d9194243bdc68b87d8989376ab52aee7da6c8e0b
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2.git
+    # ピン留め: v4.0.3 タグのコミット。SMBブラウズ（一覧取得）用。
+    revision: 1726aaaf7adf63d7d1d2a0c5d1b0e635028215c0
 
 targets:
   DeinterlacePlayer:
@@ -19,9 +23,13 @@ targets:
     sources:
       - DeinterlacePlayer
     dependencies:
-      # LGPL版プロダクト（GPL版は MPVKit-GPL。SMB不要なのでLGPLでよい）
+      # GPL版プロダクト（libsmbclient入り、smb://再生対応）。
+      # モジュール名はLGPL版と同じ Libmpv のまま。
       - package: MPVKit
-        product: MPVKit
+        product: MPVKit-GPL
+      - package: AMSMB2
+        product: AMSMB2
+        embed: true
     info:
       path: DeinterlacePlayer/Info.plist
       properties:
@@ -56,12 +64,14 @@ targets:
             LSItemContentTypes:
               - public.mpeg-2-transport-stream
         LSSupportsOpeningDocumentsInPlace: true
+        # SMBサーバー（部屋PC）へのLAN接続に必要
+        NSLocalNetworkUsageDescription: SMB共有フォルダの動画を再生するためにローカルネットワークへ接続します
         UIFileSharingEnabled: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.DeinterlacePlayer
-        MARKETING_VERSION: "0.1.2"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "4"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO

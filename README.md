@@ -1,4 +1,4 @@
-# DeinterlacePlayer（試作 v0.1）
+# DeinterlacePlayer（v0.2.0）
 
 録画TS（1080i H.264）を iPhone で、bwdif インターレース解除＋59.94fps化して再生する個人用試作アプリ。
 設計背景は `../design.md` を参照。
@@ -6,7 +6,11 @@
 ## 構成
 
 - SwiftUI 最小UI（iOS 17+）
-- 再生エンジン: [MPVKit](https://github.com/mpvkit/MPVKit)（LGPL版プロダクト `MPVKit`）経由の libmpv
+- 再生エンジン: [MPVKit](https://github.com/mpvkit/MPVKit)（GPL版プロダクト `MPVKit-GPL`、libsmbclient入り）経由の libmpv
+- SMBブラウズ: [AMSMB2](https://github.com/amosavian/AMSMB2)（v4.0.3ピン留め）で一覧取得、再生は mpv の `smb://`
+- v0.2.0 追加: SMBブラウズ、終了ボタン、解除方式切替（bwdif/w3fdif/yadif/estdif/なし＋60/30fps。
+  mcdeint/nnedi は MPVKit の FFmpeg ビルド未収録のため無効表示）、レジューム、倍速、
+  ジェスチャー（スワイプシーク/音量、ダブルタップ±10秒）、画面ロック、アスペクト比切替、設定画面
   - MPVKit はバイナリ配布のみで Swift ラッパーは無い。`import Libmpv` で C API を直接使う
   - 描画は MPVKit Demo と同じ MoltenVK 経由 `vo=gpu-next`
   - `Player/MPVViewController.swift` と `Player/MetalLayer.swift` は MPVKit Demo（Demo-iOS）を元に改変
@@ -66,5 +70,6 @@ Xcode でデバッグ実行する場合は、Metal API Validation を Off にす
 
 ## ライセンス
 
-- MPVKit（LGPL版）: LGPL v3.0。GPL版プロダクト（`MPVKit-GPL`、SMB対応）は使っていない
+- MPVKit（GPL版プロダクト `MPVKit-GPL`）: GPL v3.0（SMB対応のため v0.2.0 で切替）
+- AMSMB2: MIT（libsmb2 は LGPL v2.1、動的リンク）
 - 本アプリのコード: 個人用試作

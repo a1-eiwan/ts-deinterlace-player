@@ -23,6 +23,8 @@ final class MPVViewController: UIViewController {
     private let queue = DispatchQueue(label: "mpv.events", qos: .userInitiated)
 
     var playUrl: URL?
+    /// 起動直後に適用する vf（設定のデフォルト解除方式）。nil なら bwdif 60fps。
+    var initialVF: String?
 
     // 縦・横両対応（端末回転に追従）
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -40,6 +42,8 @@ final class MPVViewController: UIViewController {
         ("estimated-vf-fps", MPV_FORMAT_DOUBLE),
         ("frame-drop-count", MPV_FORMAT_INT64),
         ("decoder-frame-drop-count", MPV_FORMAT_INT64),
+        ("volume", MPV_FORMAT_DOUBLE),
+        ("speed", MPV_FORMAT_DOUBLE),
     ]
 
     override func viewDidLoad() {
@@ -96,7 +100,8 @@ final class MPVViewController: UIViewController {
         checkError(mpv_set_option_string(mpv, "hwdec", "no"))
         checkError(mpv_set_option_string(mpv, "vd-lavc-threads", "0")) // 0 = 自動
         // フィールドごとに1フレーム出力して 59.94fps 化。parity は auto（放送TSはTFF）。
-        checkError(mpv_set_option_string(mpv, "vf", "bwdif=mode=send_field"))
+        // 設定でデフォルト方式が変えられていればそちらを使う。
+        checkError(mpv_set_option_string(mpv, "vf", initialVF ?? "bwdif=mode=send_field"))
 
         // 先読みバッファ（数秒分）。ローカルファイルでもシーク直後の安定化に効く。
         checkError(mpv_set_option_string(mpv, "cache", "yes"))
@@ -144,8 +149,17 @@ final class MPVViewController: UIViewController {
 
     // MARK: - Playback control
 
-    func loadFile(_ url: URL) {
-        // ローカルファイルは path、URL は absoluteString を渡す
+    func loadFile(_ url: URL, startAt: Double? = nil) {
+        // レジューム開始位置。loadfile のたびに明示設定し、
+        // 前回の start が残らないようにする。
+        if let mpv {
+            if let startAt, startAt > 0 {
+                checkError(mpv_set_option_string(mpv, "start", String(startAt)))
+            } else {
+                checkError(mpv_set_option_string(mpv, "start", "none"))
+            }
+        }
+        // ローカルファイルは path、URL（smb:// 等）は absoluteString を渡す
         let arg = url.isFileURL ? url.path : url.absoluteString
         command("loadfile", args: [arg, "replace"])
     }
@@ -161,6 +175,32 @@ final class MPVViewController: UIViewController {
         command("seek", args: [String(seconds), "absolute"])
     }
 
+    func seekRelative(_ delta: Double) {
+        command("seek", args: [String(delta), "relative"])
+    }
+
+    /// 解除方式の即時差し替え（再生中でも vf チェーンだけ入れ替わる）。
+    /// 空文字列で解除なし。
+    func setVF(_ vf: String) {
+        guard let mpv else { return }
+        checkError(mpv_set_property_string(mpv, "vf", vf))
+    }
+
+    func setSpeed(_ speed: Double) {
+        setDouble("speed", speed)
+    }
+
+    func setVolume(_ volume: Double) {
+        setDouble("volume", min(max(volume, 0), 100))
+    }
+
+    /// アスペクト比モード適用（panscan / video-aspect-override のみ操作）
+    func setAspect(panscan: Double, override: String) {
+        setDouble("panscan", panscan)
+        guard let mpv else { return }
+        checkError(mpv_set_property_string(mpv, "video-aspect-override", override))
+    }
+
     // MARK: - Property access
 
     private func getFlag(_ name: String) -> Bool {
@@ -174,6 +214,12 @@ final class MPVViewController: UIViewController {
         guard let mpv else { return }
         var data: Int64 = flag ? 1 : 0
         mpv_set_property(mpv, name, MPV_FORMAT_FLAG, &data)
+    }
+
+    private func setDouble(_ name: String, _ value: Double) {
+        guard let mpv else { return }
+        var data = value
+        mpv_set_property(mpv, name, MPV_FORMAT_DOUBLE, &data)
     }
 
     // MARK: - Command

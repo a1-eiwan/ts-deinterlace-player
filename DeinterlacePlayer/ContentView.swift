@@ -1,17 +1,35 @@
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var player = PlayerState()
+    @StateObject private var settings = AppSettings()
     @State private var showingPicker = false
+    @State private var showingSMB = false
+    @State private var showingSettings = false
     @State private var currentFileName: String?
+    /// レジューム保存用キー（認証情報を含まない識別子）
+    @State private var currentIdentity: String?
     /// セキュリティスコープ付きリソースへのアクセスを再生中保持する
     @State private var scopedURL: URL?
     /// シークバー操作中の一時値（nil = 操作していない）
     @State private var scrubValue: Double?
     /// コントロールオーバーレイの表示状態（映像部分タップでトグル）
     @State private var controlsVisible = true
+    /// 画面ロック（誤タップ防止。ロック中は解除ボタン以外無効）
+    @State private var isLocked = false
+    /// 現在の解除方式と 60/30（初期値は設定のデフォルト）
+    @State private var method: DeinterlaceMethod = .bwdif
+    @State private var fieldRate = true
+    @State private var aspectMode: AspectMode = .fit
+    /// 画面中央のHUD表示（シーク/音量/倍速フィードバック）
+    @State private var hudText: String?
+    @State private var hudClearTask: Task<Void, Never>?
+    @State private var lastResumeSave = Date.distantPast
+    @State private var didApplyDefaults = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     private static let bookmarkKey = "lastFileBookmark"
 
@@ -27,15 +45,49 @@ struct ContentView: View {
         ZStack {
             videoView
                 .ignoresSafeArea()
-                // 映像部分（コントロール以外の領域）タップでUI表示をトグル。
-                // コントロールは上のレイヤーでヒットテストを吸収するため、
-                // ボタンやシークバー操作では発火しない。
-                .contentShape(Rectangle())
-                .onTapGesture {
+
+            // 映像部分のタップ/スワイプ。コントロールは上のレイヤーで
+            // ヒットテストを吸収するため、ボタン操作では発火しない。
+            GestureOverlay(
+                isLocked: isLocked,
+                onSingleTap: {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         controlsVisible.toggle()
                     }
-                }
+                },
+                onDoubleTapSeek: { delta in
+                    player.seekRelative(delta)
+                    showHUD(delta < 0 ? "−10秒" : "+10秒")
+                },
+                onSeekPreview: { target in
+                    if let target {
+                        showHUD(formatTime(target), sticky: true)
+                    } else {
+                        hideHUD()
+                    }
+                },
+                currentTime: { player.timePos },
+                duration: { player.duration },
+                onSeekCommit: { target in
+                    player.seek(to: target)
+                },
+                onVolumeChange: { volume in
+                    player.setVolume(volume)
+                    showHUD("音量 \(Int(volume))")
+                },
+                currentVolume: { player.volume }
+            )
+            .ignoresSafeArea()
+
+            if let hudText {
+                Text(hudText)
+                    .font(.title3.monospacedDigit())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                    .allowsHitTesting(false)
+            }
+
             VStack(spacing: 0) {
                 Spacer()
                 controls
@@ -45,11 +97,55 @@ struct ContentView: View {
             }
             // 非表示時もビュー構造は維持し（MPVViewController再生成回避）、
             // 透明化＋ヒットテスト無効化で全画面タップを受け付ける。
-            .opacity(controlsVisible ? 1 : 0)
-            .allowsHitTesting(controlsVisible)
+            .opacity(controlsVisible && !isLocked ? 1 : 0)
+            .allowsHitTesting(controlsVisible && !isLocked)
+
+            if isLocked {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            isLocked = false
+                            controlsVisible = true
+                        } label: {
+                            Image(systemName: "lock.fill")
+                                .font(.title3)
+                                .padding(12)
+                                .background(Color.black.opacity(0.45), in: Circle())
+                        }
+                        .padding(.trailing, 16)
+                        .padding(.bottom, isLandscapePhone ? 8 : 16)
+                    }
+                }
+            }
         }
-        .statusBarHidden(!controlsVisible)
+        .statusBarHidden(!controlsVisible || isLocked)
         .preferredColorScheme(.dark)
+        .onAppear {
+            if !didApplyDefaults {
+                didApplyDefaults = true
+                method = settings.defaultMethod
+                fieldRate = settings.defaultFieldRate
+            }
+        }
+        .onChange(of: player.timePos) { _, _ in
+            saveResumeThrottled()
+        }
+        .onChange(of: player.isPaused) { _, paused in
+            if paused { saveResume() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { saveResume() }
+        }
+        .onChange(of: settings.defaultMethod) { _, newMethod in
+            method = newMethod
+            applyVF()
+        }
+        .onChange(of: settings.defaultFieldRate) { _, newValue in
+            fieldRate = newValue
+            applyVF()
+        }
         .fileImporter(
             isPresented: $showingPicker,
             allowedContentTypes: Self.allowedTypes,
@@ -58,11 +154,19 @@ struct ContentView: View {
             switch result {
             case .success(let urls):
                 if let url = urls.first {
-                    open(url: url, saveBookmark: true)
+                    openLocal(url: url, saveBookmark: true)
                 }
             case .failure(let error):
                 print("fileImporter error: \(error)")
             }
+        }
+        .sheet(isPresented: $showingSMB) {
+            SMBBrowserView { url, identity, name in
+                openRemote(url: url, identity: identity, name: name)
+            }
+        }
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(settings: settings)
         }
     }
 
@@ -80,7 +184,12 @@ struct ContentView: View {
 
     private var videoView: some View {
         ZStack {
-            MPVPlayerView(state: player, initialURL: nil)
+            MPVPlayerView(
+                state: player,
+                initialURL: nil,
+                initialVF: settings.defaultMethod.vfString(
+                    fieldRate: settings.defaultFieldRate)
+            )
             if player.isBuffering {
                 ProgressView()
                     .controlSize(.large)
@@ -94,7 +203,7 @@ struct ContentView: View {
         .background(Color.black)
         .overlay(alignment: .topLeading) {
             debugOverlay
-                .opacity(controlsVisible ? 1 : 0)
+                .opacity(controlsVisible && settings.debugOverlayEnabled ? 1 : 0)
                 .allowsHitTesting(false)
         }
     }
@@ -121,18 +230,24 @@ struct ContentView: View {
                     .monospacedDigit()
             }
 
-            HStack(spacing: 24) {
+            HStack(spacing: 20) {
                 Button {
                     showingPicker = true
                 } label: {
-                    Label("ファイル選択", systemImage: "folder")
+                    Label("ファイル", systemImage: "folder")
+                }
+
+                Button {
+                    showingSMB = true
+                } label: {
+                    Label("SMB", systemImage: "network")
                 }
 
                 if hasBookmark {
                     Button {
                         openBookmark()
                     } label: {
-                        Label("前回のファイル", systemImage: "clock.arrow.circlepath")
+                        Label("前回", systemImage: "clock.arrow.circlepath")
                     }
                 }
 
@@ -147,12 +262,134 @@ struct ContentView: View {
                 .disabled(currentFileName == nil)
             }
 
+            HStack(spacing: 14) {
+                deinterlaceMenu
+                speedMenu
+                aspectMenu
+
+                Button {
+                    isLocked = true
+                } label: {
+                    Image(systemName: "lock.open")
+                }
+                .accessibilityLabel("画面ロック")
+
+                Button {
+                    showingSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .accessibilityLabel("設定")
+
+                Spacer()
+
+                // 終了ボタン（コントロールバー右端）。
+                // LiveContainer 通常モードではアプリ内から一覧に戻れないため、
+                // プロセスを終了して次回起動時に一覧から始める。
+                Button(role: .destructive) {
+                    saveResume()
+                    exit(0)
+                } label: {
+                    Image(systemName: "power")
+                }
+                .accessibilityLabel("終了")
+            }
+            .font(.callout)
+
             if let name = currentFileName {
                 Text(name)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+        }
+    }
+
+    private var deinterlaceMenu: some View {
+        Menu {
+            ForEach(DeinterlaceMethod.allCases) { m in
+                Button {
+                    method = m
+                    applyVF()
+                    showHUD("解除: \(m.label)")
+                } label: {
+                    if m == method {
+                        Label(m.label, systemImage: "checkmark")
+                    } else {
+                        Text(m.label)
+                    }
+                }
+                .disabled(!m.isAvailable)
+            }
+            Divider()
+            Button {
+                fieldRate = true
+                applyVF()
+                showHUD("60fps")
+            } label: {
+                if fieldRate {
+                    Label("60fps（フィールド）", systemImage: "checkmark")
+                } else {
+                    Text("60fps（フィールド）")
+                }
+            }
+            .disabled(method == .none)
+            Button {
+                fieldRate = false
+                applyVF()
+                showHUD("30fps")
+            } label: {
+                if !fieldRate {
+                    Label("30fps（フレーム）", systemImage: "checkmark")
+                } else {
+                    Text("30fps（フレーム）")
+                }
+            }
+            .disabled(method == .none)
+        } label: {
+            Label(
+                method == .none ? "解除なし" : "\(method.rawValue) \(fieldRate ? 60 : 30)",
+                systemImage: "waveform.path"
+            )
+        }
+    }
+
+    private var speedMenu: some View {
+        Menu {
+            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
+                Button {
+                    player.setSpeed(speed)
+                    showHUD(String(format: "%.2g倍速", speed))
+                } label: {
+                    if abs(player.speed - speed) < 0.01 {
+                        Label(String(format: "%.2g×", speed), systemImage: "checkmark")
+                    } else {
+                        Text(String(format: "%.2g×", speed))
+                    }
+                }
+            }
+        } label: {
+            Label(String(format: "%.2g×", player.speed), systemImage: "gauge.with.dots.needle.33percent")
+        }
+    }
+
+    private var aspectMenu: some View {
+        Menu {
+            ForEach(AspectMode.allCases) { mode in
+                Button {
+                    aspectMode = mode
+                    player.setAspect(mode)
+                    showHUD("表示: \(mode.label)")
+                } label: {
+                    if mode == aspectMode {
+                        Label(mode.label, systemImage: "checkmark")
+                    } else {
+                        Text(mode.label)
+                    }
+                }
+            }
+        } label: {
+            Label(aspectMode.label, systemImage: "aspectratio")
         }
     }
 
@@ -170,22 +407,77 @@ struct ContentView: View {
         .padding(8)
     }
 
+    // MARK: - HUD
+
+    private func showHUD(_ text: String, sticky: Bool = false) {
+        hudText = text
+        hudClearTask?.cancel()
+        if !sticky {
+            hudClearTask = Task {
+                try? await Task.sleep(for: .seconds(1.2))
+                if !Task.isCancelled {
+                    hudText = nil
+                }
+            }
+        }
+    }
+
+    private func hideHUD() {
+        hudClearTask?.cancel()
+        hudText = nil
+    }
+
+    // MARK: - 解除方式
+
+    private func applyVF() {
+        player.setVF(method.vfString(fieldRate: fieldRate))
+    }
+
+    // MARK: - レジューム
+
+    private func saveResumeThrottled() {
+        let now = Date()
+        guard now.timeIntervalSince(lastResumeSave) >= 5 else { return }
+        lastResumeSave = now
+        saveResume()
+    }
+
+    private func saveResume() {
+        guard settings.resumeEnabled, let identity = currentIdentity else { return }
+        // 終端付近まで見たら「見終わった」として消す
+        if player.duration > 0, player.duration - player.timePos < 30 {
+            ResumeStore.clear(for: identity)
+        } else {
+            ResumeStore.save(player.timePos, for: identity)
+        }
+    }
+
+    private func resumePosition(for identity: String) -> Double? {
+        guard settings.resumeEnabled,
+              let pos = ResumeStore.position(for: identity),
+              pos >= 10
+        else { return nil }
+        return pos
+    }
+
     // MARK: - File opening
 
     private var hasBookmark: Bool {
         UserDefaults.standard.data(forKey: Self.bookmarkKey) != nil
     }
 
-    private func open(url: URL, saveBookmark: Bool) {
+    private func openLocal(url: URL, saveBookmark: Bool) {
+        saveResume()
         // 前のファイルへのアクセスを解放
         scopedURL?.stopAccessingSecurityScopedResource()
 
         let accessing = url.startAccessingSecurityScopedResource()
         scopedURL = accessing ? url : nil
         currentFileName = url.lastPathComponent
+        currentIdentity = url.path
 
         if saveBookmark {
-            // 次回起動時に「前回のファイル」から開けるようブックマーク保存
+            // 次回起動時に「前回」から開けるようブックマーク保存
             if let data = try? url.bookmarkData(
                 options: .minimalBookmark,
                 includingResourceValuesForKeys: nil,
@@ -195,7 +487,18 @@ struct ContentView: View {
             }
         }
 
-        player.play(url: url)
+        player.play(url: url, startAt: resumePosition(for: url.path))
+        applyVF()
+    }
+
+    private func openRemote(url: URL, identity: String, name: String) {
+        saveResume()
+        scopedURL?.stopAccessingSecurityScopedResource()
+        scopedURL = nil
+        currentFileName = name
+        currentIdentity = identity
+        player.play(url: url, startAt: resumePosition(for: identity))
+        applyVF()
     }
 
     private func openBookmark() {
@@ -213,7 +516,7 @@ struct ContentView: View {
             print("bookmark resolve failed")
             return
         }
-        open(url: url, saveBookmark: isStale)
+        openLocal(url: url, saveBookmark: isStale)
     }
 
     private func formatTime(_ seconds: Double) -> String {
