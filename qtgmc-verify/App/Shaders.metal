@@ -1,13 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// nnedi3 single-plane prototype kernel.
-// One thread per missing-line pixel. Functionally follows FFmpeg
-// vf_nnedi.c (process_new prescreener -> cubic, else predictor + wae5),
-// but WITHOUT prescreener-based compaction: threads in a SIMD group
-// diverge when only some pixels need the predictor, so this measures
-// correctness, not achievable speed. See design.md for the two-pass
-// compaction design needed for 1080i60.
+// nnedi3 single-plane kernels. Functionally follows FFmpeg vf_nnedi.c
+// (process_new prescreener -> cubic, else predictor + wae5).
+// Two variants, switchable in the app for comparison:
+//  - nnediDeinterlace: naive one thread per missing-line pixel.
+//    SIMD groups diverge when only some pixels need the predictor,
+//    so its GPU time is an upper bound (v0.1.1: 25.04 ms at 1080i).
+//  - nnediPrescreenCompact + nnediPredictList: two-pass compaction
+//    (v0.2.0), predictor work only for prescreener-passed pixels.
 //
 // Convention: kept field rows are frame lines y=2r (top field).
 // Missing line y=2r+1 is between kept rows r and r+1.
@@ -139,6 +140,100 @@ kernel void nnediDeinterlace(device const float *field   [[buffer(0)]],
         v = predict(field, p, predictorW, int(x), int(r));
     }
     output[(2 * r + 1) * p.width + x] = v;
+}
+
+// ---------------------------------------------------------------------
+// Two-pass compaction version (v0.2.0).
+//
+// Pass 1 (nnediPrescreenCompact): one thread per missing-line pixel.
+// Cubic pixels are written immediately; predictor pixels append their
+// packed coordinate (x | r << 16) to a list. Appends are reserved per
+// threadgroup (256 threads): threads count locally in threadgroup
+// memory, thread 0 reserves one contiguous block from the global
+// atomic counter, so global atomic contention is 1 per threadgroup.
+// Pass 2 (nnediPredictList): one thread per list entry, launched with
+// indirect dispatch sized by nnediMakeIndirectArgs from the counter.
+// This removes the SIMD divergence of the naive kernel: predictor
+// work is paid only for pixels the prescreener actually passes.
+
+kernel void nnediPrescreenCompact(device const float *field [[buffer(0)]],
+                                  device float *output      [[buffer(1)]],
+                                  device const float *prescreenerW [[buffer(2)]],
+                                  device uint *predictList  [[buffer(5)]],
+                                  device atomic_uint *counter [[buffer(6)]],
+                                  constant NNEDIParams &p   [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    uint total = p.width * p.fieldHeight;
+    bool inRange = gid < total;
+    uint x = inRange ? (gid % p.width) : 0;
+    uint r = inRange ? (gid / p.width) : 0;
+
+    bool needPredict = false;
+    if (inRange) {
+        if (p.pscrnEnabled != 0 &&
+            prescreenCubic(field, p, prescreenerW, int(x), int(r))) {
+            output[(2 * r + 1) * p.width + x] =
+                cubicInterp(field, p, int(x), int(r));
+        } else {
+            needPredict = true;
+        }
+    }
+
+    threadgroup atomic_uint localCounter;
+    threadgroup uint blockBase;
+    if (tid == 0) {
+        atomic_store_explicit(&localCounter, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint localIndex = 0;
+    if (needPredict) {
+        localIndex = atomic_fetch_add_explicit(&localCounter, 1u,
+                                               memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        uint count = atomic_load_explicit(&localCounter,
+                                          memory_order_relaxed);
+        blockBase = atomic_fetch_add_explicit(counter, count,
+                                              memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (needPredict) {
+        predictList[blockBase + localIndex] = x | (r << 16);
+    }
+}
+
+// Writes MTLDispatchThreadgroupsIndirectArguments {x, y, z} for a
+// 256-thread threadgroup covering the predictor list (at least 1 group;
+// nnediPredictList bounds-checks against the counter).
+kernel void nnediMakeIndirectArgs(device const uint *counter [[buffer(6)]],
+                                  device uint *indirectArgs  [[buffer(7)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid != 0) return;
+    uint count = counter[0];
+    uint groups = (count + 255) / 256;
+    indirectArgs[0] = max(groups, 1u);
+    indirectArgs[1] = 1;
+    indirectArgs[2] = 1;
+}
+
+kernel void nnediPredictList(device const float *field   [[buffer(0)]],
+                             device float *output        [[buffer(1)]],
+                             device const float *predictorW [[buffer(3)]],
+                             constant NNEDIParams &p     [[buffer(4)]],
+                             device const uint *predictList [[buffer(5)]],
+                             device const uint *counter  [[buffer(6)]],
+                             uint gid [[thread_position_in_grid]]) {
+    if (gid >= counter[0]) return;
+    uint packed = predictList[gid];
+    uint x = packed & 0xffffu;
+    uint r = packed >> 16;
+    output[(2 * r + 1) * p.width + x] =
+        predict(field, p, predictorW, int(x), int(r));
 }
 
 // Copy kept lines into the output frame (even lines).

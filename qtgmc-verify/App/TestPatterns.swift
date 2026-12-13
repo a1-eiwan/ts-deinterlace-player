@@ -105,6 +105,50 @@ enum TestPatterns {
         return img
     }
 
+    /// Mostly smooth / flat progressive chart with a few edges, for a
+    /// low prescreener pass-through load (measured with the CPU
+    /// reference: about 8.5% at 1920x1080, vs 46% for chart()).
+    /// Gives a second point on the pass-rate vs GPU-time curve, closer
+    /// to real broadcast material than the high-frequency chart.
+    static func smoothChart(width: Int, height: Int) -> [Float] {
+        var img = [Float](repeating: 0, count: width * height)
+        let cx = Double(width) * 0.72
+        let cy = Double(height) * 0.34
+        for y in 0..<height {
+            for x in 0..<width {
+                var v = 60.0 + 60.0 * Double(x) / Double(width)
+                    + 40.0 * Double(y) / Double(height)
+                v += 18.0 * sin(Double(x) / 140.0) * cos(Double(y) / 110.0)
+                // Large flat rectangles (few edges).
+                if x > width / 8 && x < width * 3 / 8
+                    && y > height / 6 && y < height * 2 / 5 {
+                    v = 150.0
+                }
+                if x > width / 2 && x < width * 7 / 8
+                    && y > height * 3 / 5 && y < height * 5 / 6 {
+                    v = 90.0
+                }
+                // Shallow diagonal step edge.
+                if Double(x) + Double(y) * 0.7 > Double(width) * 0.62 {
+                    v += 35.0
+                }
+                // A few thin diagonal lines.
+                if x < width / 2 && (x + y) % 96 < 2 {
+                    v = 235.0
+                }
+                // Circle outline.
+                let dx = Double(x) - cx
+                let dy = Double(y) - cy
+                let dist = (dx * dx + dy * dy).squareRoot()
+                if abs(dist - Double(height) * 0.22) < 2.0 {
+                    v = 225.0
+                }
+                img[y * width + x] = Float(min(255.0, max(0.0, v)))
+            }
+        }
+        return img
+    }
+
     /// Keep even lines of a progressive frame as the top field.
     static func topField(of frame: [Float], width: Int, height: Int) -> [Float] {
         let fieldHeight = height / 2
