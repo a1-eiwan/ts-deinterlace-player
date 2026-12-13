@@ -866,6 +866,12 @@ struct PipelineRenderParams {
     uint height;
     float2 uvScale;
     float2 uvOffset;
+    // 0 = BT.709 limited, 1 = BT.601 limited,
+    // 2 = BT.709 full, 3 = BT.601 full (v0.7.0 color display).
+    uint colorMode;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
 struct PipelineVertexOut {
@@ -882,10 +888,35 @@ vertex PipelineVertexOut pipelineVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
+// Color presentation (v0.7.0): luma float frame 1920x1080 plus
+// Cb/Cr float frames 960x540 (bilinearly upsampled here).
+// YUV -> RGB per colorMode; default BT.709 limited range, with
+// BT.601 / full-range variants selected from stream metadata.
+static inline float pipelineSampleChroma(device const float *plane,
+                                         float fx, float fy) {
+    float cx = clamp(fx, 0.0f, 959.0f);
+    float cy = clamp(fy, 0.0f, 539.0f);
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(x0 + 1, 959u);
+    uint y1 = min(y0 + 1, 539u);
+    float tx = cx - float(x0);
+    float ty = cy - float(y0);
+    float v00 = plane[y0 * 960u + x0];
+    float v10 = plane[y0 * 960u + x1];
+    float v01 = plane[y1 * 960u + x0];
+    float v11 = plane[y1 * 960u + x1];
+    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+}
+
 fragment float4 pipelineFragment(PipelineVertexOut in [[stage_in]],
                                  device const float *frame [[buffer(0)]],
+                                 device const float *cbPlane
+                                     [[buffer(1)]],
+                                 device const float *crPlane
+                                     [[buffer(2)]],
                                  constant PipelineRenderParams &p
-                                     [[buffer(1)]]) {
+                                     [[buffer(3)]]) {
     float2 uv = in.uv * p.uvScale + p.uvOffset;
     if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -893,8 +924,48 @@ fragment float4 pipelineFragment(PipelineVertexOut in [[stage_in]],
     uint x = min(uint(uv.x * float(p.width)), p.width - 1);
     // uv.y = 0 at the bottom of the drawable; frame row 0 is top.
     uint y = min(uint((1.0f - uv.y) * float(p.height)), p.height - 1);
-    float v = clamp(frame[y * p.width + x] / 255.0f, 0.0f, 1.0f);
-    return float4(v, v, v, 1.0f);
+    float luma = frame[y * p.width + x];
+    float cfx = uv.x * 960.0f - 0.5f;
+    float cfy = (1.0f - uv.y) * 540.0f - 0.5f;
+    float cb = pipelineSampleChroma(cbPlane, cfx, cfy);
+    float cr = pipelineSampleChroma(crPlane, cfx, cfy);
+
+    float yy;
+    float cbn;
+    float crn;
+    float kr;
+    float kgb;
+    float kgr;
+    float kb;
+    if (p.colorMode == 1u) {
+        // BT.601 limited.
+        yy = (luma - 16.0f) / 219.0f;
+        cbn = (cb - 128.0f) / 224.0f;
+        crn = (cr - 128.0f) / 224.0f;
+        kr = 1.402f; kgb = -0.344136f; kgr = -0.714136f; kb = 1.772f;
+    } else if (p.colorMode == 2u) {
+        // BT.709 full.
+        yy = luma / 255.0f;
+        cbn = (cb - 128.0f) / 255.0f;
+        crn = (cr - 128.0f) / 255.0f;
+        kr = 1.5748f; kgb = -0.1873f; kgr = -0.4681f; kb = 1.8556f;
+    } else if (p.colorMode == 3u) {
+        // BT.601 full (JPEG coefficients).
+        yy = luma / 255.0f;
+        cbn = (cb - 128.0f) / 255.0f;
+        crn = (cr - 128.0f) / 255.0f;
+        kr = 1.402f; kgb = -0.344136f; kgr = -0.714136f; kb = 1.772f;
+    } else {
+        // BT.709 limited (default).
+        yy = (luma - 16.0f) / 219.0f;
+        cbn = (cb - 128.0f) / 224.0f;
+        crn = (cr - 128.0f) / 224.0f;
+        kr = 1.5748f; kgb = -0.1873f; kgr = -0.4681f; kb = 1.8556f;
+    }
+    float r = clamp(yy + kr * crn, 0.0f, 1.0f);
+    float g = clamp(yy + kgb * cbn + kgr * crn, 0.0f, 1.0f);
+    float b = clamp(yy + kb * cbn, 0.0f, 1.0f);
+    return float4(r, g, b, 1.0f);
 }
 
 // v0.6.0 real TS decode path: extract one field from a decoded
@@ -940,4 +1011,170 @@ kernel void pipelineExtractField(device const uchar *src [[buffer(0)]],
         / float(p.dstFieldHeight) - 0.5f;
     field[gid.y * p.dstWidth + gid.x] =
         pipelineSampleField(src, p, fx, fy);
+}
+
+// ------------------------------------------------------------------
+// Chroma planes (v0.7.0). Cb/Cr are handled at 960x540 frame size
+// (960x270 per field): field separation by row parity of the
+// chroma frame, missing lines by vertical cubic interpolation
+// (Catmull-Rom, weights [-1,9,9,-1]/16 -- the same cubic nnedi's
+// prescreener falls back to; chroma is smooth and half resolution,
+// so a full nnedi pass would buy little). Chroma siting is the
+// naive simplification: chroma rows are treated like luma rows
+// (no MPEG-2/H.264 interlaced chroma phase correction), matching
+// the existing naive-bob vertical phase of the luma path.
+// Motion compensation reuses the luma vectors scaled by 1/2 with
+// bilinear sampling and the same SAD confidence weights.
+
+kernel void pipelineGenChromaField(device float *cb [[buffer(0)]],
+                                   device float *cr [[buffer(1)]],
+                                   constant PipelineParams &p
+                                       [[buffer(2)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width || gid.y >= p.fieldHeight) return;
+    // Frame coordinates matching the luma synthetic scene.
+    float t = float(p.frameIndex);
+    float x = float(gid.x) * 2.0f;
+    float y = float(gid.y * 2 + p.parity) * 2.0f;
+    float wx = x - 3.0f * t;
+    float wy = y - 1.0f * t;
+    float cbv = 128.0f + 42.0f * sin(wx / 310.0f + 0.7f);
+    float crv = 128.0f + 42.0f * cos(wy / 270.0f - 0.4f);
+    if (wx > 160.0f && wx < 700.0f && wy > 700.0f && wy < 1020.0f) {
+        cbv = 92.0f;
+        crv = 178.0f;
+    }
+    if (y < 140.0f) {
+        cbv = 172.0f;
+        crv = 92.0f;
+    }
+    float cx = fmod(600.0f - 5.0f * t, 2400.0f);
+    if (cx < -300.0f) cx += 2400.0f;
+    float cy = 400.0f + 2.0f * fmod(t, 240.0f);
+    float d1x = x - cx;
+    float d1y = y - cy;
+    if (d1x * d1x + d1y * d1y < 220.0f * 220.0f) {
+        cbv = 82.0f;
+        crv = 108.0f;
+    }
+    float rx = fmod(1360.0f + 7.0f * t, 2600.0f);
+    if (rx > 2300.0f) rx -= 2600.0f;
+    float ry = 720.0f - 3.0f * fmod(t, 200.0f);
+    if (fabs(x - rx) < 300.0f && fabs(y - ry) < 180.0f) {
+        cbv = 198.0f;
+        crv = 152.0f;
+    }
+    if (y > 980.0f && y < 1040.0f) {
+        float sx = x + 4.0f * t;
+        int cell = int(floor(sx / 28.0f));
+        float on = pipelineHash01(cell, 7, 99) > 0.45f ? 1.0f : 0.0f;
+        float inCell = fmod(sx, 28.0f);
+        bool lit = on > 0.5f && inCell > 4.0f && inCell < 22.0f
+            && y > 992.0f && y < 1028.0f;
+        cbv = lit ? 92.0f : 128.0f;
+        crv = lit ? 198.0f : 128.0f;
+    }
+    uint index = gid.y * p.width + gid.x;
+    cb[index] = clamp(cbv, 16.0f, 240.0f);
+    cr[index] = clamp(crv, 16.0f, 240.0f);
+}
+
+// Cubic bob for one chroma plane: kept rows y=2r copy field row r,
+// missing rows are Catmull-Rom interpolation of field rows
+// r-1, r, r+1, r+2 at t=0.5.
+kernel void pipelineChromaBob(device const float *field [[buffer(0)]],
+                              device float *frame [[buffer(1)]],
+                              constant PipelineParams &p [[buffer(2)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width || gid.y >= p.fieldHeight * 2) return;
+    uint r = gid.y / 2;
+    float v;
+    if (gid.y % 2 == 0) {
+        v = field[r * p.width + gid.x];
+    } else {
+        int fh = int(p.fieldHeight);
+        int r0 = clamp(int(r) - 1, 0, fh - 1);
+        int r1 = int(r);
+        int r2 = clamp(int(r) + 1, 0, fh - 1);
+        int r3 = clamp(int(r) + 2, 0, fh - 1);
+        v = (-field[uint(r0) * p.width + gid.x]
+             + 9.0f * field[uint(r1) * p.width + gid.x]
+             + 9.0f * field[uint(r2) * p.width + gid.x]
+             - field[uint(r3) * p.width + gid.x]) / 16.0f;
+    }
+    frame[gid.y * p.width + gid.x] = v;
+}
+
+// Generic float -> half conversion (params width/fieldHeight are
+// the frame size), used for the chroma ring.
+kernel void pipelineFloatToHalf(device const float *src [[buffer(0)]],
+                                device half *dst [[buffer(1)]],
+                                constant PipelineParams &p [[buffer(2)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.width || gid.y >= p.fieldHeight) return;
+    uint index = gid.y * p.width + gid.x;
+    dst[index] = half(src[index]);
+}
+
+static inline float sampleBilinearHalf(device const half *img,
+                                       uint width, uint height,
+                                       float fx, float fy) {
+    float cx = clamp(fx, 0.0f, float(width) - 1.0f);
+    float cy = clamp(fy, 0.0f, float(height) - 1.0f);
+    uint x0 = uint(floor(cx));
+    uint y0 = uint(floor(cy));
+    uint x1 = min(x0 + 1, width - 1);
+    uint y1 = min(y0 + 1, height - 1);
+    float tx = cx - float(x0);
+    float ty = cy - float(y0);
+    float v00 = float(img[y0 * width + x0]);
+    float v10 = float(img[y0 * width + x1]);
+    float v01 = float(img[y1 * width + x0]);
+    float v11 = float(img[y1 * width + x1]);
+    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+}
+
+// Chroma motion-compensated temporal average. Params width/height
+// are the chroma frame size (960x540); blocksX/blocksY are the
+// LUMA block grid (120x68) because vectors and SAD come from the
+// luma estimation. Vectors are halved for chroma resolution.
+kernel void pipelineChromaWarpAverage(
+        device const half *cur [[buffer(0)]],
+        device const half *prev [[buffer(1)]],
+        device const half *next [[buffer(2)]],
+        device const uint *vecPrev [[buffer(3)]],
+        device const uint *vecNext [[buffer(4)]],
+        device const float *sadPrev [[buffer(5)]],
+        device const float *sadNext [[buffer(6)]],
+        device float *out [[buffer(7)]],
+        constant MotionParams &p [[buffer(8)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    uint x = gid.x;
+    uint y = gid.y;
+    if (x >= p.width || y >= p.height) return;
+    uint blockIndex = ((y * 2) / 16) * p.blocksX + ((x * 2) / 16);
+
+    uint packedPrev = vecPrev[blockIndex];
+    uint packedNext = vecNext[blockIndex];
+    float dxPrev = float(unpackComponent(packedPrev, 0)) * 0.5f;
+    float dyPrev = float(unpackComponent(packedPrev, 16)) * 0.5f;
+    float dxNext = float(unpackComponent(packedNext, 0)) * 0.5f;
+    float dyNext = float(unpackComponent(packedNext, 16)) * 0.5f;
+
+    uint index = y * p.width + x;
+    float c = float(cur[index]);
+    float warpedPrev = sampleBilinearHalf(prev, p.width, p.height,
+                                          float(x) + dxPrev,
+                                          float(y) + dyPrev);
+    float warpedNext = sampleBilinearHalf(next, p.width, p.height,
+                                          float(x) + dxNext,
+                                          float(y) + dyNext);
+
+    float madPrev = sadPrev[blockIndex] / 256.0f;
+    float madNext = sadNext[blockIndex] / 256.0f;
+    float wPrev = clamp(1.0f - madPrev / 25.0f, 0.0f, 1.0f);
+    float wNext = clamp(1.0f - madNext / 25.0f, 0.0f, 1.0f);
+
+    out[index] = (wPrev * warpedPrev + 2.0f * c + wNext * warpedNext)
+                 / (wPrev + 2.0f + wNext);
 }

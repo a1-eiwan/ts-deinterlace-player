@@ -17,8 +17,9 @@ import Libavutil
 ///
 /// Only 8-bit formats whose first plane is luma (yuv420p family,
 /// nv12, gray8, ...) are accepted; anything else is reported as an
-/// error instead of silently misreading the plane. Chroma and
-/// audio are intentionally not handled in this prototype.
+/// error instead of silently misreading the plane. Chroma planes
+/// are returned as tight-packed Cb/Cr (v0.7.0); audio is not
+/// handled in this prototype.
 struct TSStreamInfo {
     var codecName: String
     var width: Int
@@ -27,11 +28,18 @@ struct TSStreamInfo {
     var fieldOrderText: String
     var topFieldFirst: Bool
     var pixFmtName: String
+    // Color metadata for YUV -> RGB conversion (v0.7.0):
+    // 0 = BT.709 limited, 1 = BT.601 limited,
+    // 2 = BT.709 full, 3 = BT.601 full. Unspecified / BT.2020
+    // metadata falls back to BT.709 (documented simplification).
+    var colorMode: Int
+    var colorText: String
 
     var summary: String {
         let fpsText = fps > 0 ? String(format: "%.3f fps", fps) : "fps不明"
         return "\(codecName) \(width)x\(height) \(fpsText) "
-            + "field_order=\(fieldOrderText) pix_fmt=\(pixFmtName)"
+            + "field_order=\(fieldOrderText) pix_fmt=\(pixFmtName) "
+            + "color=\(colorText)"
     }
 }
 
@@ -40,6 +48,15 @@ struct TSDecodedFrame {
     var luma: [UInt8]
     var width: Int
     var height: Int
+    /// Tight-packed Cb / Cr planes (v0.7.0), each
+    /// chromaWidth * chromaHeight bytes. For 4:2:0 these are
+    /// ceil(width/2) x ceil(height/2); 4:2:2 and 4:4:4 keep
+    /// their native chroma size and the GPU extract scales them.
+    /// Gray sources get neutral 128 chroma.
+    var cb: [UInt8]
+    var cr: [UInt8]
+    var chromaWidth: Int
+    var chromaHeight: Int
 }
 
 final class TSDecoder {
@@ -156,6 +173,20 @@ final class TSDecoder {
         } else {
             pixFmtName = "unknown(\(pixFmt.rawValue))"
         }
+        // Color metadata (v0.7.0): BT.601 family spaces map to the
+        // 601 matrix, everything else (709, unspecified, 2020) to
+        // 709; JPEG range or yuvj pix_fmt means full range.
+        let colorSpace = codecpar.pointee.color_space
+        let is601 = colorSpace == AVCOL_SPC_BT470BG
+            || colorSpace == AVCOL_SPC_SMPTE170M
+            || colorSpace == AVCOL_SPC_FCC
+        let isFull = codecpar.pointee.color_range == AVCOL_RANGE_JPEG
+            || pixFmt == AV_PIX_FMT_YUVJ420P
+            || pixFmt == AV_PIX_FMT_YUVJ422P
+            || pixFmt == AV_PIX_FMT_YUVJ444P
+        let colorMode = (is601 ? 1 : 0) + (isFull ? 2 : 0)
+        let colorText = (is601 ? "BT.601" : "BT.709")
+            + (isFull ? " full" : " limited")
         info = TSStreamInfo(
             codecName: codecName,
             width: Int(decoder.pointee.width),
@@ -163,7 +194,9 @@ final class TSDecoder {
             fps: fps,
             fieldOrderText: fieldOrderText,
             topFieldFirst: topFirst,
-            pixFmtName: pixFmtName)
+            pixFmtName: pixFmtName,
+            colorMode: colorMode,
+            colorText: colorText)
     }
 
     func close() {
@@ -198,6 +231,25 @@ final class TSDecoder {
             AV_PIX_FMT_GRAY8,
         ]
         return supported.contains { $0.rawValue == format }
+    }
+
+    /// Tight-packed copy of one plane; neutral 128 fill when the
+    /// plane pointer is missing or the stride is too small.
+    private func copyPlane(_ plane: UnsafeMutablePointer<UInt8>?,
+                           linesize: Int, width: Int,
+                           height: Int) -> [UInt8] {
+        var out = [UInt8](repeating: 128, count: width * height)
+        guard let plane = plane, linesize >= width else {
+            return out
+        }
+        out.withUnsafeMutableBufferPointer { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            for row in 0..<height {
+                memcpy(dstBase + row * width,
+                       plane + row * linesize, width)
+            }
+        }
+        return out
     }
 
     /// Decode the next video frame. Returns nil at end of stream
@@ -242,10 +294,67 @@ final class TSDecoder {
                                plane + row * linesize, width)
                     }
                 }
+                // Chroma planes (v0.7.0). Native chroma size per
+                // format; the GPU extract scales to 960x270 fields.
+                let halfW = (width + 1) / 2
+                let halfH = (height + 1) / 2
+                var chromaWidth = halfW
+                var chromaHeight = halfH
+                var cb = [UInt8](repeating: 128,
+                                 count: halfW * halfH)
+                var cr = [UInt8](repeating: 128,
+                                 count: halfW * halfH)
+                let fmt = AVPixelFormat(rawValue: formatValue)
+                if fmt == AV_PIX_FMT_YUV420P
+                    || fmt == AV_PIX_FMT_YUVJ420P
+                    || fmt == AV_PIX_FMT_YUV422P
+                    || fmt == AV_PIX_FMT_YUVJ422P
+                    || fmt == AV_PIX_FMT_YUV444P
+                    || fmt == AV_PIX_FMT_YUVJ444P {
+                    if fmt == AV_PIX_FMT_YUV422P
+                        || fmt == AV_PIX_FMT_YUVJ422P {
+                        chromaHeight = height
+                    }
+                    if fmt == AV_PIX_FMT_YUV444P
+                        || fmt == AV_PIX_FMT_YUVJ444P {
+                        chromaWidth = width
+                        chromaHeight = height
+                    }
+                    cb = copyPlane(frame.pointee.data.1,
+                                   linesize: Int(frame.pointee.linesize.1),
+                                   width: chromaWidth,
+                                   height: chromaHeight)
+                    cr = copyPlane(frame.pointee.data.2,
+                                   linesize: Int(frame.pointee.linesize.2),
+                                   width: chromaWidth,
+                                   height: chromaHeight)
+                } else if fmt == AV_PIX_FMT_NV12
+                    || fmt == AV_PIX_FMT_NV21 {
+                    // Interleaved CbCr (NV12) or CrCb (NV21).
+                    if let uv = frame.pointee.data.1 {
+                        let uvStride = Int(frame.pointee.linesize.1)
+                        let cbFirst = fmt == AV_PIX_FMT_NV12
+                        for row in 0..<halfH {
+                            for col in 0..<halfW {
+                                let pair = uv + row * uvStride + col * 2
+                                let first = pair[0]
+                                let second = pair[1]
+                                cb[row * halfW + col] =
+                                    cbFirst ? first : second
+                                cr[row * halfW + col] =
+                                    cbFirst ? second : first
+                            }
+                        }
+                    }
+                }
+                // GRAY8 keeps the neutral chroma filled above.
                 av_frame_unref(frame)
                 let ms = Date().timeIntervalSince(start) * 1000.0
                 return (TSDecodedFrame(luma: luma, width: width,
-                                       height: height), ms)
+                                       height: height,
+                                       cb: cb, cr: cr,
+                                       chromaWidth: chromaWidth,
+                                       chromaHeight: chromaHeight), ms)
             }
             if receiveRet == TSDecoder.avErrorEOF {
                 return nil

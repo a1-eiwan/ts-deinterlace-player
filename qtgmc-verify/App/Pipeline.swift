@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Continuous playback pipeline prototype (v0.5.0).
+/// Continuous playback pipeline prototype (v0.5.0, color v0.7.0).
 ///
 /// Synthetic interlaced source generated on the GPU (one 1920x540
 /// field per frame, top-field first), then per mode:
@@ -53,6 +53,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     static let fieldHeight = 540
     static let frameHeight = 1080
     static let paddedHeight = 1088
+    // Chroma (v0.7.0): 4:2:0 at half resolution both axes.
+    static let chromaWidth = 960
+    static let chromaFieldHeight = 270
+    static let chromaFrameHeight = 540
 
     @Published var statsText = "停止中"
     @Published var running = false
@@ -75,6 +79,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private let downsamplePipeline: MTLComputePipelineState
     private let estimatePipeline: MTLComputePipelineState
     private let warpPipeline: MTLComputePipelineState
+    private let genChromaPipeline: MTLComputePipelineState
+    private let chromaBobPipeline: MTLComputePipelineState
+    private let floatToHalfPipeline: MTLComputePipelineState
+    private let chromaWarpPipeline: MTLComputePipelineState
     private let renderPipeline: MTLRenderPipelineState
 
     private let fieldBuffer: MTLBuffer
@@ -97,7 +105,26 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private let outMC: MTLBuffer
     private let outSimple: MTLBuffer
 
+    // Chroma buffers (v0.7.0): float fields/frames plus a half
+    // ring for motion compensation, mirroring the luma path.
+    private let cbFieldBuffer: MTLBuffer
+    private let crFieldBuffer: MTLBuffer
+    private let cbBobbedBuffer: MTLBuffer
+    private let crBobbedBuffer: MTLBuffer
+    private let cbExpandedBuffer: MTLBuffer
+    private let crExpandedBuffer: MTLBuffer
+    private var chromaRing: [[MTLBuffer]] = [] // [slot][cb, cr] half
+    private let cbOutMC: MTLBuffer
+    private let crOutMC: MTLBuffer
+    private var stagingCbBuffers: [MTLBuffer] = []
+    private var stagingCrBuffers: [MTLBuffer] = []
+    // YUV -> RGB matrix selection (see TSStreamInfo.colorMode).
+    // Synthetic source is generated as BT.709 limited.
+    private var colorMode: UInt32 = 0
+
     private var displayBuffer: MTLBuffer
+    private var displayCbBuffer: MTLBuffer
+    private var displayCrBuffer: MTLBuffer
     private var displayHeight = PipelineRenderer.frameHeight
     private var fieldIndex = 0
     private var ringCount = 0
@@ -108,6 +135,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private var genTimes: [Double] = []
     private var nnediTimes: [Double] = []
     private var motionTimes: [Double] = []
+    // Chroma GPU time (v0.7.0): bob/expand+convert in one command
+    // buffer, warp average in another; displayed as their sum.
+    private var chromaTimes: [Double] = []
+    private var chromaWarpTimes: [Double] = []
     private var startTime: TimeInterval = 0
     private var lastDrawTime: TimeInterval = 0
     private var frameCount = 0
@@ -151,6 +182,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         var height: UInt32
         var uvScale: SIMD2<Float>
         var uvOffset: SIMD2<Float>
+        var colorMode: UInt32
+        var pad0: UInt32
+        var pad1: UInt32
+        var pad2: UInt32
     }
 
     struct ExtractParams {
@@ -183,6 +218,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         downsamplePipeline = try compute("motionDownsample2x")
         estimatePipeline = try compute("motionEstimate")
         warpPipeline = try compute("motionWarpAverage")
+        genChromaPipeline = try compute("pipelineGenChromaField")
+        chromaBobPipeline = try compute("pipelineChromaBob")
+        floatToHalfPipeline = try compute("pipelineFloatToHalf")
+        chromaWarpPipeline = try compute("pipelineChromaWarpAverage")
         guard let vertexFn = library.makeFunction(name: "pipelineVertex"),
               let fragmentFn = library.makeFunction(name: "pipelineFragment")
         else {
@@ -212,6 +251,47 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         expandedBuffer = try makeBuffer(w * PipelineRenderer.frameHeight
                                         * floatSize)
         displayBuffer = expandedBuffer
+        let cw = PipelineRenderer.chromaWidth
+        cbFieldBuffer = try makeBuffer(
+            cw * PipelineRenderer.chromaFieldHeight * floatSize)
+        crFieldBuffer = try makeBuffer(
+            cw * PipelineRenderer.chromaFieldHeight * floatSize)
+        cbBobbedBuffer = try makeBuffer(
+            cw * PipelineRenderer.chromaFrameHeight * floatSize)
+        crBobbedBuffer = try makeBuffer(
+            cw * PipelineRenderer.chromaFrameHeight * floatSize)
+        cbExpandedBuffer = try makeBuffer(
+            cw * PipelineRenderer.chromaFrameHeight * floatSize)
+        crExpandedBuffer = try makeBuffer(
+            cw * PipelineRenderer.chromaFrameHeight * floatSize)
+        // Neutral chroma until the first frame is processed, so an
+        // underrun at startup shows gray instead of green.
+        for buffer in [cbExpandedBuffer, crExpandedBuffer] {
+            let ptr = buffer.contents().bindMemory(
+                to: Float.self,
+                capacity: cw * PipelineRenderer.chromaFrameHeight)
+            for i in 0..<(cw * PipelineRenderer.chromaFrameHeight) {
+                ptr[i] = 128.0
+            }
+        }
+        displayCbBuffer = cbExpandedBuffer
+        displayCrBuffer = crExpandedBuffer
+        for _ in 0..<3 {
+            chromaRing.append([
+                try makeBuffer(cw * PipelineRenderer.chromaFrameHeight
+                               * halfSize),
+                try makeBuffer(cw * PipelineRenderer.chromaFrameHeight
+                               * halfSize),
+            ])
+            stagingCbBuffers.append(try makeBuffer(
+                cw * PipelineRenderer.chromaFrameHeight))
+            stagingCrBuffers.append(try makeBuffer(
+                cw * PipelineRenderer.chromaFrameHeight))
+        }
+        cbOutMC = try makeBuffer(
+            cw * PipelineRenderer.chromaFrameHeight * floatSize)
+        crOutMC = try makeBuffer(
+            cw * PipelineRenderer.chromaFrameHeight * floatSize)
         for _ in 0..<4 {
             compactSets.append(try engine.makeCompactBuffers(
                 width: w, fieldHeight: PipelineRenderer.fieldHeight))
@@ -256,6 +336,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         genTimes = []
         nnediTimes = []
         motionTimes = []
+        chromaTimes = []
+        chromaWarpTimes = []
         decodeTimes = []
         passRates = []
         frameCount = 0
@@ -292,6 +374,9 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     /// already running so the switch takes effect immediately.
     func setSource(_ newSource: PipelineSource) {
         source = newSource
+        if newSource == .synthetic {
+            colorMode = 0 // generated as BT.709 limited
+        }
         ringCount = 0
         currentFrame = nil
         nextParity = nil
@@ -393,6 +478,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             if let info = decoder.info {
                 DispatchQueue.main.async { [weak self] in
                     self?.topFieldFirst = info.topFieldFirst
+                    self?.colorMode = UInt32(info.colorMode)
                 }
                 setSourceInfo("素材: \(info.summary)（SWデコード）")
             }
@@ -482,6 +568,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let gen = genTimes
         let nnedi = nnediTimes
         let motion = motionTimes
+        let chroma = chromaTimes
+        let chromaWarp = chromaWarpTimes
         let decode = decodeTimes
         let pass = passRates
         let frames = frameCount
@@ -503,9 +591,13 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let (genAvg, genMax) = avgMax(gen)
         let (nnediAvg, nnediMax) = avgMax(nnedi)
         let (motionAvg, motionMax) = avgMax(motion)
+        let (chromaAvg, chromaMax) = avgMax(chroma)
+        let (chromaWarpAvg, chromaWarpMax) = avgMax(chromaWarp)
+        let chromaTotalAvg = chromaAvg + chromaWarpAvg
+        let chromaTotalMax = chromaMax + chromaWarpMax
         let (decodeAvg, decodeMax) = avgMax(decode)
         let (passAvg, passMax) = avgMax(pass)
-        let totalAvg = nnediAvg + motionAvg
+        let totalAvg = nnediAvg + motionAvg + chromaTotalAvg
         var fps = 0.0
         if draws.count > 10, let first = draws.first,
            let last = draws.last, last > first {
@@ -523,11 +615,15 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 + "GPU 生成/抽出 平均 %.2f ms / 最大 %.2f ms（別計上）\n"
                 + "GPU nnedi+変換 平均 %.2f ms / 最大 %.2f ms\n"
                 + "GPU 動き補償 平均 %.2f ms / 最大 %.2f ms\n"
-                + "GPU 合計（nnedi+動き）平均 %.2f ms（予算の %.1f%%）\n"
+                + "GPU 色差 平均 %.2f ms / 最大 %.2f ms"
+                + "（cubicボブ+変換+ワープ）\n"
+                + "GPU 合計（nnedi+動き+色差）平均 %.2f ms"
+                + "（予算の %.1f%%）\n"
                 + "prescreener通過率（直近平均）: %.1f%% / 最大 %.1f%%\n",
             mode.rawValue, source.rawValue, elapsed, frames, dropped, fps,
             genAvg, genMax, nnediAvg, nnediMax,
-            motionAvg, motionMax, totalAvg,
+            motionAvg, motionMax, chromaTotalAvg, chromaTotalMax,
+            totalAvg,
             totalAvg / budget * 100.0, passAvg, passMax)
         if source != .synthetic {
             text += String(
@@ -562,6 +658,31 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             height: (PipelineRenderer.fieldHeight + 15) / 16, depth: 1)
         encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
         encoder.endEncoding()
+        // Color synthetic scene (v0.7.0): Cb/Cr fields matching
+        // the luma shapes, generated in the same command buffer
+        // (counted with generation, reported apart).
+        if let chromaEncoder = commandBuffer
+            .makeComputeCommandEncoder() {
+            var chromaParams = PipelineParams(
+                width: UInt32(PipelineRenderer.chromaWidth),
+                fieldHeight: UInt32(
+                    PipelineRenderer.chromaFieldHeight),
+                frameIndex: UInt32(index),
+                parity: UInt32(index % 2))
+            chromaEncoder.setComputePipelineState(genChromaPipeline)
+            chromaEncoder.setBuffer(cbFieldBuffer, offset: 0, index: 0)
+            chromaEncoder.setBuffer(crFieldBuffer, offset: 0, index: 1)
+            chromaEncoder.setBytes(
+                &chromaParams,
+                length: MemoryLayout<PipelineParams>.stride, index: 2)
+            let chromaGrid = MTLSize(
+                width: (PipelineRenderer.chromaWidth + 15) / 16,
+                height: (PipelineRenderer.chromaFieldHeight + 15) / 16,
+                depth: 1)
+            chromaEncoder.dispatchThreadgroups(
+                chromaGrid, threadsPerThreadgroup: group)
+            chromaEncoder.endEncoding()
+        }
         if mode == .none {
             encodeExpand(commandBuffer)
         }
@@ -569,22 +690,31 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
 
     /// No-deinterlace mode: field rows doubled into expandedBuffer.
     private func encodeExpand(_ commandBuffer: MTLCommandBuffer) {
+        encodeExpandPlane(commandBuffer, field: fieldBuffer,
+                          frame: expandedBuffer,
+                          width: PipelineRenderer.width,
+                          fieldHeight: PipelineRenderer.fieldHeight)
+    }
+
+    private func encodeExpandPlane(_ commandBuffer: MTLCommandBuffer,
+                                   field: MTLBuffer, frame: MTLBuffer,
+                                   width: Int, fieldHeight: Int) {
         guard let expand = commandBuffer.makeComputeCommandEncoder()
         else { return }
         var params = PipelineParams(
-            width: UInt32(PipelineRenderer.width),
-            fieldHeight: UInt32(PipelineRenderer.fieldHeight),
+            width: UInt32(width),
+            fieldHeight: UInt32(fieldHeight),
             frameIndex: 0, parity: 0)
         expand.setComputePipelineState(expandPipeline)
-        expand.setBuffer(fieldBuffer, offset: 0, index: 0)
-        expand.setBuffer(expandedBuffer, offset: 0, index: 1)
+        expand.setBuffer(field, offset: 0, index: 0)
+        expand.setBuffer(frame, offset: 0, index: 1)
         expand.setBytes(&params,
                         length: MemoryLayout<PipelineParams>.stride,
                         index: 2)
         let group = MTLSize(width: 16, height: 16, depth: 1)
         let expandGrid = MTLSize(
-            width: (PipelineRenderer.width + 15) / 16,
-            height: (PipelineRenderer.frameHeight + 15) / 16, depth: 1)
+            width: (width + 15) / 16,
+            height: (fieldHeight * 2 + 15) / 16, depth: 1)
         expand.dispatchThreadgroups(expandGrid,
                                     threadsPerThreadgroup: group)
         expand.endEncoding()
@@ -595,29 +725,166 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     /// sources included; fields are never mixed vertically).
     private func encodeExtract(_ commandBuffer: MTLCommandBuffer,
                                staging: MTLBuffer,
+                               stagingCb: MTLBuffer,
+                               stagingCr: MTLBuffer,
                                frame: TSDecodedFrame, parity: Int) {
+        encodeExtractPlane(commandBuffer, staging: staging,
+                           srcWidth: frame.width,
+                           srcHeight: frame.height, parity: parity,
+                           dst: fieldBuffer,
+                           dstWidth: PipelineRenderer.width,
+                           dstFieldHeight: PipelineRenderer.fieldHeight)
+        // Chroma fields (v0.7.0): same field-space extraction on
+        // the native chroma plane, scaled to 960x270. Chroma row
+        // parity follows the luma field (naive siting, see
+        // Shaders.metal chroma note).
+        encodeExtractPlane(commandBuffer, staging: stagingCb,
+                           srcWidth: frame.chromaWidth,
+                           srcHeight: frame.chromaHeight,
+                           parity: parity, dst: cbFieldBuffer,
+                           dstWidth: PipelineRenderer.chromaWidth,
+                           dstFieldHeight:
+                               PipelineRenderer.chromaFieldHeight)
+        encodeExtractPlane(commandBuffer, staging: stagingCr,
+                           srcWidth: frame.chromaWidth,
+                           srcHeight: frame.chromaHeight,
+                           parity: parity, dst: crFieldBuffer,
+                           dstWidth: PipelineRenderer.chromaWidth,
+                           dstFieldHeight:
+                               PipelineRenderer.chromaFieldHeight)
+        if mode == .none {
+            encodeExpand(commandBuffer)
+        }
+    }
+
+    private func encodeExtractPlane(_ commandBuffer: MTLCommandBuffer,
+                                    staging: MTLBuffer,
+                                    srcWidth: Int, srcHeight: Int,
+                                    parity: Int, dst: MTLBuffer,
+                                    dstWidth: Int,
+                                    dstFieldHeight: Int) {
         guard let encoder = commandBuffer.makeComputeCommandEncoder()
         else { return }
         var params = ExtractParams(
-            srcWidth: UInt32(frame.width),
-            srcHeight: UInt32(frame.height),
+            srcWidth: UInt32(srcWidth),
+            srcHeight: UInt32(srcHeight),
             parity: UInt32(parity),
-            dstWidth: UInt32(PipelineRenderer.width),
-            dstFieldHeight: UInt32(PipelineRenderer.fieldHeight))
+            dstWidth: UInt32(dstWidth),
+            dstFieldHeight: UInt32(dstFieldHeight))
         encoder.setComputePipelineState(extractPipeline)
         encoder.setBuffer(staging, offset: 0, index: 0)
-        encoder.setBuffer(fieldBuffer, offset: 0, index: 1)
+        encoder.setBuffer(dst, offset: 0, index: 1)
         encoder.setBytes(&params,
                          length: MemoryLayout<ExtractParams>.stride,
                          index: 2)
         let group = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(
-            width: (PipelineRenderer.width + 15) / 16,
-            height: (PipelineRenderer.fieldHeight + 15) / 16, depth: 1)
+            width: (dstWidth + 15) / 16,
+            height: (dstFieldHeight + 15) / 16, depth: 1)
         encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
         encoder.endEncoding()
+    }
+
+    /// Chroma stage (v0.7.0), own command buffer so its GPU time
+    /// is measured separately: cubic bob Cb/Cr fields to 960x540
+    /// and convert to the half ring for motion compensation. In
+    /// no-deinterlace mode the fields are row-doubled instead.
+    private func encodeChroma(_ commandBuffer: MTLCommandBuffer,
+                              slot: Int) {
+        let cw = PipelineRenderer.chromaWidth
+        let cfh = PipelineRenderer.chromaFieldHeight
         if mode == .none {
-            encodeExpand(commandBuffer)
+            encodeExpandPlane(commandBuffer, field: cbFieldBuffer,
+                              frame: cbExpandedBuffer,
+                              width: cw, fieldHeight: cfh)
+            encodeExpandPlane(commandBuffer, field: crFieldBuffer,
+                              frame: crExpandedBuffer,
+                              width: cw, fieldHeight: cfh)
+            return
+        }
+        let planes: [(MTLBuffer, MTLBuffer, MTLBuffer)] = [
+            (cbFieldBuffer, cbBobbedBuffer, chromaRing[slot][0]),
+            (crFieldBuffer, crBobbedBuffer, chromaRing[slot][1]),
+        ]
+        for (field, bobbed, ring) in planes {
+            guard let encoder = commandBuffer
+                .makeComputeCommandEncoder() else { return }
+            var params = PipelineParams(
+                width: UInt32(cw), fieldHeight: UInt32(cfh),
+                frameIndex: 0, parity: 0)
+            encoder.setComputePipelineState(chromaBobPipeline)
+            encoder.setBuffer(field, offset: 0, index: 0)
+            encoder.setBuffer(bobbed, offset: 0, index: 1)
+            encoder.setBytes(
+                &params,
+                length: MemoryLayout<PipelineParams>.stride, index: 2)
+            let group = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(
+                width: (cw + 15) / 16,
+                height: (PipelineRenderer.chromaFrameHeight + 15) / 16,
+                depth: 1)
+            encoder.dispatchThreadgroups(grid,
+                                         threadsPerThreadgroup: group)
+            encoder.endEncoding()
+            guard let convert = commandBuffer
+                .makeComputeCommandEncoder() else { return }
+            var convertParams = PipelineParams(
+                width: UInt32(cw),
+                fieldHeight: UInt32(
+                    PipelineRenderer.chromaFrameHeight),
+                frameIndex: 0, parity: 0)
+            convert.setComputePipelineState(floatToHalfPipeline)
+            convert.setBuffer(bobbed, offset: 0, index: 0)
+            convert.setBuffer(ring, offset: 0, index: 1)
+            convert.setBytes(
+                &convertParams,
+                length: MemoryLayout<PipelineParams>.stride, index: 2)
+            convert.dispatchThreadgroups(grid,
+                                         threadsPerThreadgroup: group)
+            convert.endEncoding()
+        }
+    }
+
+    /// Chroma warp average with luma vectors halved (v0.7.0).
+    /// Runs after the luma motion command buffer on the same
+    /// queue, so vectors/SAD are ready.
+    private func encodeChromaWarp(_ commandBuffer: MTLCommandBuffer,
+                                  prevSlot: Int, curSlot: Int,
+                                  nextSlot: Int) {
+        let outs = [cbOutMC, crOutMC]
+        for plane in 0..<2 {
+            guard let encoder = commandBuffer
+                .makeComputeCommandEncoder() else { return }
+            var params = MotionEngine.Params(
+                width: UInt32(PipelineRenderer.chromaWidth),
+                height: UInt32(PipelineRenderer.chromaFrameHeight),
+                blocksX: UInt32(PipelineRenderer.width / 16),
+                blocksY: UInt32(PipelineRenderer.paddedHeight / 16),
+                radius: 0, step: 1, useParent: 0, lambda: 0)
+            encoder.setComputePipelineState(chromaWarpPipeline)
+            encoder.setBuffer(chromaRing[curSlot][plane], offset: 0,
+                              index: 0)
+            encoder.setBuffer(chromaRing[prevSlot][plane], offset: 0,
+                              index: 1)
+            encoder.setBuffer(chromaRing[nextSlot][plane], offset: 0,
+                              index: 2)
+            encoder.setBuffer(vecLevels[0][0], offset: 0, index: 3)
+            encoder.setBuffer(vecLevels[1][0], offset: 0, index: 4)
+            encoder.setBuffer(sadLevels[0][0], offset: 0, index: 5)
+            encoder.setBuffer(sadLevels[1][0], offset: 0, index: 6)
+            encoder.setBuffer(outs[plane], offset: 0, index: 7)
+            encoder.setBytes(
+                &params,
+                length: MemoryLayout<MotionEngine.Params>.stride,
+                index: 8)
+            let group = MTLSize(width: 16, height: 16, depth: 1)
+            let grid = MTLSize(
+                width: (PipelineRenderer.chromaWidth + 15) / 16,
+                height: (PipelineRenderer.chromaFrameHeight + 15) / 16,
+                depth: 1)
+            encoder.dispatchThreadgroups(grid,
+                                         threadsPerThreadgroup: group)
+            encoder.endEncoding()
         }
     }
 
@@ -822,8 +1089,34 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                                    field.frame.luma.count)
                         }
                     }
+                    // Chroma staging (v0.7.0), same rotation.
+                    func stageChroma(
+                        _ buffers: inout [MTLBuffer],
+                        _ plane: [UInt8]) -> MTLBuffer {
+                        if buffers[stagingIndex].length < plane.count {
+                            if let bigger = device.makeBuffer(
+                                length: plane.count,
+                                options: .storageModeShared) {
+                                buffers[stagingIndex] = bigger
+                            }
+                        }
+                        let buffer = buffers[stagingIndex]
+                        plane.withUnsafeBufferPointer { src in
+                            if let base = src.baseAddress {
+                                memcpy(buffer.contents(), base,
+                                       plane.count)
+                            }
+                        }
+                        return buffer
+                    }
+                    let stagingCb = stageChroma(&stagingCbBuffers,
+                                                field.frame.cb)
+                    let stagingCr = stageChroma(&stagingCrBuffers,
+                                                field.frame.cr)
                     if let extractCB = queue.makeCommandBuffer() {
                         encodeExtract(extractCB, staging: staging,
+                                      stagingCb: stagingCb,
+                                      stagingCr: stagingCr,
                                       frame: field.frame,
                                       parity: field.parity)
                         extractCB.addCompletedHandler { [weak self] cb in
@@ -846,7 +1139,20 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 if !supplyReady {
                     // Underrun: render the previous frame as-is.
                 } else if mode == .none {
+                    if let chromaCB = queue.makeCommandBuffer() {
+                        encodeChroma(chromaCB, slot: slot)
+                        chromaCB.addCompletedHandler { [weak self] cb in
+                            guard let self = self else { return }
+                            self.statsLock.lock()
+                            self.record(&self.chromaTimes,
+                                        cb.gpuEndTime - cb.gpuStartTime)
+                            self.statsLock.unlock()
+                        }
+                        chromaCB.commit()
+                    }
                     displayBuffer = expandedBuffer
+                    displayCbBuffer = cbExpandedBuffer
+                    displayCrBuffer = crExpandedBuffer
                     displayHeight = PipelineRenderer.frameHeight
                 } else if let nnediCB = queue.makeCommandBuffer() {
                     var params = engine.makeParams(
@@ -890,6 +1196,19 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                         self.statsLock.unlock()
                     }
                     nnediCB.commit()
+                    // Chroma bob + ring convert (v0.7.0), timed
+                    // separately from luma nnedi.
+                    if let chromaCB = queue.makeCommandBuffer() {
+                        encodeChroma(chromaCB, slot: slot)
+                        chromaCB.addCompletedHandler { [weak self] cb in
+                            guard let self = self else { return }
+                            self.statsLock.lock()
+                            self.record(&self.chromaTimes,
+                                        cb.gpuEndTime - cb.gpuStartTime)
+                            self.statsLock.unlock()
+                        }
+                        chromaCB.commit()
+                    }
                     ringCount += 1
                     if mode == .nnediMC && ringCount >= 3,
                        let motionCB = queue.makeCommandBuffer() {
@@ -905,10 +1224,33 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                             self.statsLock.unlock()
                         }
                         motionCB.commit()
+                        // Chroma warp with halved luma vectors.
+                        if let chromaWarpCB = queue
+                            .makeCommandBuffer() {
+                            encodeChromaWarp(
+                                chromaWarpCB,
+                                prevSlot: (index - 2) % 3,
+                                curSlot: (index - 1) % 3,
+                                nextSlot: slot)
+                            chromaWarpCB.addCompletedHandler {
+                                [weak self] cb in
+                                guard let self = self else { return }
+                                self.statsLock.lock()
+                                self.record(
+                                    &self.chromaWarpTimes,
+                                    cb.gpuEndTime - cb.gpuStartTime)
+                                self.statsLock.unlock()
+                            }
+                            chromaWarpCB.commit()
+                        }
                         displayBuffer = outMC
+                        displayCbBuffer = cbOutMC
+                        displayCrBuffer = crOutMC
                         displayHeight = PipelineRenderer.frameHeight
                     } else {
                         displayBuffer = bobbedBuffer
+                        displayCbBuffer = cbBobbedBuffer
+                        displayCrBuffer = crBobbedBuffer
                         displayHeight = PipelineRenderer.frameHeight
                     }
                 }
@@ -959,12 +1301,15 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         var renderParams = RenderParams(
             width: UInt32(PipelineRenderer.width),
             height: UInt32(displayHeight),
-            uvScale: scale, uvOffset: offset)
+            uvScale: scale, uvOffset: offset,
+            colorMode: colorMode, pad0: 0, pad1: 0, pad2: 0)
         encoder.setRenderPipelineState(renderPipeline)
         encoder.setFragmentBuffer(displayBuffer, offset: 0, index: 0)
+        encoder.setFragmentBuffer(displayCbBuffer, offset: 0, index: 1)
+        encoder.setFragmentBuffer(displayCrBuffer, offset: 0, index: 2)
         encoder.setFragmentBytes(
             &renderParams, length: MemoryLayout<RenderParams>.stride,
-            index: 1)
+            index: 3)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0,
                                vertexCount: 3)
         encoder.endEncoding()
@@ -1022,7 +1367,7 @@ struct PipelineView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("連続再生パイプライン v0.6.1")
+                Text("連続再生パイプライン v0.7.0")
                     .font(.headline)
                 Spacer()
                 Button("閉じる") {
@@ -1074,9 +1419,13 @@ struct PipelineView: View {
                 + "（MPEG-2 / H.264、1920x1080i）、または実TSファイル。"
                 + "TSはMPVKit同梱FFmpeg（libavcodec）でソフトウェア"
                 + "デコードし、輝度フィールド→nnediボブ解除→動き推定＋"
-                + "動き補償平均（1フレーム遅延）→表示を通しで60fps"
-                + "ペーシング再生します（輝度のみ、音声・色差なし、"
-                + "EOFでループ）。実ファイルではprescreener通過率と"
+                + "動き補償平均（1フレーム遅延）→カラー表示を通しで"
+                + "60fpsペーシング再生します（音声なし、EOFでループ）。"
+                + "色差は960x540、cubicボブ＋輝度ベクトル半分での"
+                + "ワープ平均、BT.709 limited基本"
+                + "（メタデータでBT.601/full切替）。色差位相は"
+                + "輝度と同じ素朴な行パリティ扱いです。"
+                + "実ファイルではprescreener通過率と"
                 + "デコードCPU時間が実測できます。")
                 .font(.footnote)
                 .foregroundColor(.secondary)

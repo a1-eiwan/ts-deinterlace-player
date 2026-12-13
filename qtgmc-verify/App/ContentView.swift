@@ -10,10 +10,10 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("QTGMC検証 v0.6.1")
+                Text("QTGMC検証 v0.7.0")
                     .font(.title2)
                     .fontWeight(.bold)
-                Text("nnedi3（n32/s32x4/qual1/pscrn2、輝度のみ）のMetal実装の"
+                Text("nnedi3（n32/s32x4/qual1/pscrn2）のMetal実装の"
                     + "正しさ確認とGPU時間実測用。素朴な1カーネル版と"
                     + "2パスcompaction版の比較、動き推定"
                     + "（階層ブロックマッチング）、連続再生パイプライン"
