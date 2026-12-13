@@ -244,3 +244,175 @@ kernel void copyKeptLines(device const float *field [[buffer(0)]],
     if (gid.x >= p.width || gid.y >= p.fieldHeight) return;
     output[(2 * gid.y) * p.width + gid.x] = field[gid.y * p.width + gid.x];
 }
+
+// ---------------------------------------------------------------------
+// Motion estimation prototype (v0.3.0), QTGMC-lite component test.
+//
+// Hierarchical block matching in the spirit of MVTools:
+//   block 16x16, pyramid levels 2 (1/4) -> 1 (1/2) -> 0 (full),
+//   coarse search radius 8 at level 2 (= +/-32 px at full res),
+//   refinement radius 2 at levels 1 and 0, integer-pixel vectors.
+// Cost = SAD + lambda * Manhattan distance from the predictor
+// (zero at the coarse level, parent vector x2 when refining),
+// a small coherence penalty like MVTools' lambda.
+// Candidate blocks are sampled with edge clamping (no candidate is
+// rejected for crossing the frame border).
+// Frame size is 1920x1088 internally (1080 padded to a multiple of
+// 16 at every pyramid level: 1920x1088 -> 960x544 -> 480x272).
+//
+// motionWarpAverage is the minimal temporal smoothing demo:
+// prev/next warped to the current frame position by the estimated
+// vectors, averaged with binomial weights [1,2,1]/4, with a
+// per-block confidence weight from the final SAD
+// (w = clamp(1 - meanAbsDiff/25, 0, 1)) so occluded or mismatched
+// blocks contribute less. It also writes the uncompensated
+// [1,2,1]/4 average for comparison.
+
+struct MotionParams {
+    uint width;     // current level frame width
+    uint height;    // current level frame height
+    uint blocksX;
+    uint blocksY;
+    uint radius;    // search radius in this level's pixels
+    uint step;      // SAD sampling step (2 at coarse levels, 1 at full)
+    uint useParent; // 0/1: predictor from parentVectors
+    float lambda;   // coherence penalty per pixel of predictor distance
+};
+
+static inline float sampleClamped(device const float *img, uint width,
+                                  uint height, int x, int y) {
+    int cx = clamp(x, 0, int(width) - 1);
+    int cy = clamp(y, 0, int(height) - 1);
+    return img[uint(cy) * width + uint(cx)];
+}
+
+static inline uint packVector(int dx, int dy) {
+    return (uint(dx) & 0xffffu) | ((uint(dy) & 0xffffu) << 16);
+}
+
+static inline int unpackComponent(uint packed, uint shift) {
+    int v = int((packed >> shift) & 0xffffu);
+    if (v >= 32768) v -= 65536;
+    return v;
+}
+
+// 2x2 box downsample. Params width/height describe the SOURCE.
+kernel void motionDownsample2x(device const float *src [[buffer(0)]],
+                               device float *dst       [[buffer(1)]],
+                               constant MotionParams &p [[buffer(2)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    uint dstW = p.width / 2;
+    uint dstH = p.height / 2;
+    if (gid.x >= dstW || gid.y >= dstH) return;
+    uint sx = gid.x * 2;
+    uint sy = gid.y * 2;
+    float sum = src[sy * p.width + sx]
+              + src[sy * p.width + sx + 1]
+              + src[(sy + 1) * p.width + sx]
+              + src[(sy + 1) * p.width + sx + 1];
+    dst[gid.y * dstW + gid.x] = sum * 0.25f;
+}
+
+// One thread per 16x16 block. Writes packed vector + best SAD
+// (SAD without the coherence penalty, summed over sampled pixels).
+kernel void motionEstimate(device const float *cur  [[buffer(0)]],
+                           device const float *ref  [[buffer(1)]],
+                           device const uint *parentVectors [[buffer(2)]],
+                           device uint *outVectors  [[buffer(3)]],
+                           device float *outSad     [[buffer(4)]],
+                           constant MotionParams &p [[buffer(5)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    uint bx = gid.x;
+    uint by = gid.y;
+    if (bx >= p.blocksX || by >= p.blocksY) return;
+
+    int centerX = 0;
+    int centerY = 0;
+    if (p.useParent != 0) {
+        uint parentBlocksX = p.blocksX / 2;
+        uint packed = parentVectors[(by / 2) * parentBlocksX + (bx / 2)];
+        centerX = unpackComponent(packed, 0) * 2;
+        centerY = unpackComponent(packed, 16) * 2;
+    }
+
+    int originX = int(bx) * 16;
+    int originY = int(by) * 16;
+    int radius = int(p.radius);
+    float bestCost = 1e30f;
+    float bestSad = 0.0f;
+    int bestX = centerX;
+    int bestY = centerY;
+
+    for (int dy = centerY - radius; dy <= centerY + radius; dy++) {
+        for (int dx = centerX - radius; dx <= centerX + radius; dx++) {
+            float sad = 0.0f;
+            for (uint py = 0; py < 16; py += p.step) {
+                for (uint px = 0; px < 16; px += p.step) {
+                    float a = cur[(uint(originY) + py) * p.width
+                                  + uint(originX) + px];
+                    float b = sampleClamped(ref, p.width, p.height,
+                                            originX + dx + int(px),
+                                            originY + dy + int(py));
+                    sad += fabs(a - b);
+                }
+            }
+            float dist = float(abs(dx - centerX) + abs(dy - centerY));
+            float cost = sad + p.lambda * dist;
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestSad = sad;
+                bestX = dx;
+                bestY = dy;
+            }
+        }
+    }
+
+    uint index = by * p.blocksX + bx;
+    outVectors[index] = packVector(bestX, bestY);
+    outSad[index] = bestSad;
+}
+
+// Per-pixel motion-compensated temporal average + plain average.
+// Params width/height are the full frame size, blocksX the block grid.
+kernel void motionWarpAverage(device const float *cur  [[buffer(0)]],
+                              device const float *prev [[buffer(1)]],
+                              device const float *next [[buffer(2)]],
+                              device const uint *vecPrev [[buffer(3)]],
+                              device const uint *vecNext [[buffer(4)]],
+                              device const float *sadPrev [[buffer(5)]],
+                              device const float *sadNext [[buffer(6)]],
+                              device float *outMC      [[buffer(7)]],
+                              device float *outSimple  [[buffer(8)]],
+                              constant MotionParams &p [[buffer(9)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint x = gid.x;
+    uint y = gid.y;
+    if (x >= p.width || y >= p.height) return;
+    uint blockIndex = (y / 16) * p.blocksX + (x / 16);
+
+    uint packedPrev = vecPrev[blockIndex];
+    uint packedNext = vecNext[blockIndex];
+    int dxPrev = unpackComponent(packedPrev, 0);
+    int dyPrev = unpackComponent(packedPrev, 16);
+    int dxNext = unpackComponent(packedNext, 0);
+    int dyNext = unpackComponent(packedNext, 16);
+
+    float c = cur[y * p.width + x];
+    float warpedPrev = sampleClamped(prev, p.width, p.height,
+                                     int(x) + dxPrev, int(y) + dyPrev);
+    float warpedNext = sampleClamped(next, p.width, p.height,
+                                     int(x) + dxNext, int(y) + dyNext);
+
+    // Confidence from final-level SAD (256 sampled pixels at step 1).
+    float madPrev = sadPrev[blockIndex] / 256.0f;
+    float madNext = sadNext[blockIndex] / 256.0f;
+    float wPrev = clamp(1.0f - madPrev / 25.0f, 0.0f, 1.0f);
+    float wNext = clamp(1.0f - madNext / 25.0f, 0.0f, 1.0f);
+
+    uint index = y * p.width + x;
+    outMC[index] = (wPrev * warpedPrev + 2.0f * c + wNext * warpedNext)
+                 / (wPrev + 2.0f + wNext);
+    float plainPrev = prev[index];
+    float plainNext = next[index];
+    outSimple[index] = (plainPrev + 2.0f * c + plainNext) * 0.25f;
+}

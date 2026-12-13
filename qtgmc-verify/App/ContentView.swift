@@ -9,12 +9,13 @@ struct ContentView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("QTGMC検証 v0.2.0")
+                Text("QTGMC検証 v0.3.0")
                     .font(.title2)
                     .fontWeight(.bold)
                 Text("nnedi3（n32/s32x4/qual1/pscrn2、輝度のみ）のMetal実装の"
                     + "正しさ確認とGPU時間実測用。素朴な1カーネル版と"
-                    + "2パスcompaction版を切り替えて比較できます。")
+                    + "2パスcompaction版の比較に加え、動き推定"
+                    + "（階層ブロックマッチング）の試作も測れます。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
 
@@ -43,6 +44,16 @@ struct ContentView: View {
                     .disabled(model.busy || !model.weightsReady)
                 }
 
+                HStack(spacing: 12) {
+                    Button("動き推定テスト") {
+                        model.runMotionTest()
+                    }
+                    .disabled(model.busy)
+                    Text("（重み不要）")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+
                 if model.busy {
                     ProgressView()
                 }
@@ -52,7 +63,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let preview = model.preview {
-                    Text("合成チャート解除結果（960x540）")
+                    Text(model.previewCaption)
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     Image(uiImage: preview)

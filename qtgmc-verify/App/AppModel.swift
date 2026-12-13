@@ -14,8 +14,11 @@ final class AppModel: ObservableObject {
 @Published var busy: Bool = false
 @Published var logText: String = "まだ実行していません"
 @Published var preview: UIImage? = nil
+@Published var previewCaption: String = "合成チャート解除結果（960x540）"
 
 private var engine: NNEDIMetalEngine? = nil
+private var motionEngine: MotionEngine? = nil
+private var motionFrames: MotionScene.Frames? = nil
 
 static let weightsURLString =
 "https://github.com/dubhater/vapoursynth-nnedi3/raw/master/src/nnedi3_weights.bin"
@@ -265,6 +268,7 @@ func runVerification() {
             self.logText = text
             if let previewImage = previewImage {
                 self.preview = previewImage
+                self.previewCaption = "合成チャート解除結果（960x540）"
             }
             self.busy = false
         }
@@ -339,6 +343,206 @@ func runBenchmark() {
         let text = lines.joined(separator: "\n")
         DispatchQueue.main.async {
             self.logText = text
+            self.busy = false
+        }
+    }
+}
+
+
+// MARK: - Motion estimation prototype (v0.3.0)
+
+private func motionAccuracy(vectors: [(Int, Int)], sign: Int,
+                            frames: MotionScene.Frames,
+                            refLabel: [UInt8])
+    -> (eligible: Int, exact: Int, meanError: Double) {
+    let width = MotionScene.width
+    let blocksX = MotionScene.blocksX
+    let blocksY = MotionScene.blocksY
+    var eligible = 0
+    var exact = 0
+    var errorSum = 0.0
+    for by in 0..<blocksY {
+        for bx in 0..<blocksX {
+            if bx < 3 || by < 3 || bx >= blocksX - 3 || by >= blocksY - 3 {
+                continue
+            }
+            // Block must be a single layer in the current frame.
+            let lab = frames.labelCur[by * 16 * width + bx * 16]
+            var uniform = true
+            var mean = 0.0
+            for py in 0..<16 {
+                for px in 0..<16 {
+                    let index = (by * 16 + py) * width + bx * 16 + px
+                    if frames.labelCur[index] != lab { uniform = false }
+                    mean += Double(frames.cur[index])
+                }
+            }
+            if !uniform { continue }
+            mean /= 256.0
+            var variance = 0.0
+            for py in 0..<16 {
+                for px in 0..<16 {
+                    let index = (by * 16 + py) * width + bx * 16 + px
+                    let d = Double(frames.cur[index]) - mean
+                    variance += d * d
+                }
+            }
+            // Flat blocks are estimation-ambiguous: excluded.
+            if (variance / 256.0).squareRoot() < 12.0 { continue }
+            let velocity = MotionScene.velocities[Int(lab)]
+            let truthX = velocity.0 * sign
+            let truthY = velocity.1 * sign
+            // Destination block in the reference frame must be the
+            // same layer (not occluded / disoccluded).
+            let destX = bx * 16 + truthX
+            let destY = by * 16 + truthY
+            var destUniform = true
+            for py in 0..<16 {
+                for px in 0..<16 {
+                    let index = (destY + py) * width + destX + px
+                    if refLabel[index] != lab { destUniform = false }
+                }
+            }
+            if !destUniform { continue }
+            eligible += 1
+            let estimated = vectors[by * blocksX + bx]
+            let error = abs(estimated.0 - truthX)
+                + abs(estimated.1 - truthY)
+            errorSum += Double(error)
+            if error == 0 { exact += 1 }
+        }
+    }
+    let meanError = eligible > 0 ? errorSum / Double(eligible) : 0
+    return (eligible, exact, meanError)
+}
+
+private func motionRMSE(_ image: [Float], clean: [Float]) -> Double {
+    let width = MotionScene.width
+    var se = 0.0
+    var n = 0
+    for y in 48..<MotionScene.displayHeight - 48 {
+        for x in 48..<width - 48 {
+            let e = Double(image[y * width + x] - clean[y * width + x])
+            se += e * e
+            n += 1
+        }
+    }
+    return (se / Double(n)).squareRoot()
+}
+
+func runMotionTest() {
+    guard !busy else { return }
+    busy = true
+    logText = "動き推定テスト実行中…（合成素材生成＋推定＋ベンチ）"
+    DispatchQueue.global(qos: .userInitiated).async {
+        var lines: [String] = []
+        var previewImage: UIImage? = nil
+        do {
+            if self.motionEngine == nil {
+                self.motionEngine = try MotionEngine()
+            }
+            guard let engine = self.motionEngine else {
+                throw NNEDIWeightsError.unsupported("motion engine")
+            }
+            if self.motionFrames == nil {
+                self.motionFrames = MotionScene.makeFrames()
+            }
+            guard let frames = self.motionFrames else {
+                throw NNEDIWeightsError.unsupported("motion frames")
+            }
+            let result = try engine.run(frames: frames)
+            let frameBudget = 1000.0 / 59.94
+
+            lines.append("動き推定試作: ブロック16x16、階層探索"
+                + "（1/4解像度で±8＝実寸±32px、1/2・等倍で±2精密化）、")
+            lines.append("SAD＋予測ベクトルからの距離ペナルティ、"
+                + "整数ピクセル精度、輝度のみ")
+            lines.append("合成素材: 背景パン(+6,+2)、円(-10,+4)、"
+                + "矩形(+14,-6) px/フレーム、ノイズσ≈8")
+            lines.append("真値比較の対象: 単一レイヤー・標準偏差12以上・"
+                + "参照側でも同レイヤー（遮蔽なし）・端3ブロックを除く")
+            let accPrev = self.motionAccuracy(
+                vectors: result.vecPrev, sign: -1, frames: frames,
+                refLabel: frames.labelPrev)
+            let accNext = self.motionAccuracy(
+                vectors: result.vecNext, sign: 1, frames: frames,
+                refLabel: frames.labelNext)
+            for entry in [("前フレーム方向", accPrev),
+                          ("後フレーム方向", accNext)] {
+                let acc = entry.1
+                let rate = acc.eligible > 0
+                    ? 100.0 * Double(acc.exact) / Double(acc.eligible) : 0
+                lines.append(String(
+                    format: "%@: 対象%dブロック中 完全一致 %.1f%%、平均誤差 %.2f px（マンハッタン）",
+                    entry.0, acc.eligible, rate, acc.meanError))
+            }
+            lines.append("")
+            lines.append("時間方向平均（重み[1,2,1]/4、正解=ノイズなし現フレーム）:")
+            lines.append(String(format: "RMSE 現フレーム単体 %.2f",
+                                self.motionRMSE(frames.cur,
+                                                clean: frames.cleanCur)))
+            lines.append(String(format: "RMSE 補償なし平均 %.2f",
+                                self.motionRMSE(result.simpleAverage,
+                                                clean: frames.cleanCur)))
+            lines.append(String(
+                format: "RMSE 動き補償平均 %.2f（SAD信頼度重み付き）",
+                self.motionRMSE(result.mcAverage, clean: frames.cleanCur)))
+
+            // Benchmarks: estimation only, then estimation + warp.
+            let estTimes = try engine.benchmark(
+                frames: frames, includeWarp: false,
+                warmup: 3, iterations: 20)
+            let fullTimes = try engine.benchmark(
+                frames: frames, includeWarp: true,
+                warmup: 3, iterations: 20)
+            func stats(_ times: [Double]) -> (Double, Double) {
+                let ms = times.map { $0 * 1000.0 }
+                return (ms.reduce(0, +) / Double(ms.count), ms.min() ?? 0)
+            }
+            let est = stats(estTimes)
+            let full = stats(fullTimes)
+            lines.append("")
+            lines.append("GPU時間 1920x1080相当・輝度のみ、20回平均"
+                + "（予算16.68ms）:")
+            lines.append(String(
+                format: "動き推定のみ（両方向）平均 %.2f ms / 最小 %.2f ms（予算の %.1f%%）",
+                est.0, est.1, 100.0 * est.0 / frameBudget))
+            lines.append(String(
+                format: "推定＋補償平均まで 平均 %.2f ms / 最小 %.2f ms（予算の %.1f%%）",
+                full.0, full.1, 100.0 * full.0 / frameBudget))
+            lines.append("nnedi compaction版との合計（輝度のみ）:")
+            lines.append(String(
+                format: "通過率8.5%%実測4.70msと合計 %.2f ms（予算の %.1f%%）",
+                full.0 + 4.70, 100.0 * (full.0 + 4.70) / frameBudget))
+            lines.append(String(
+                format: "通過率20%%推定9.47msと合計 %.2f ms（予算の %.1f%%）",
+                full.0 + 9.47, 100.0 * (full.0 + 9.47) / frameBudget))
+            lines.append("注: 実写素材での推定品質・色差・遮蔽処理は未検証。"
+                + "推定は前後両方向分を含む")
+
+            // Preview: MC average downsampled by 2.
+            let previewWidth = MotionScene.width / 2
+            let previewHeight = MotionScene.displayHeight / 2
+            var small = [Float](repeating: 0,
+                                count: previewWidth * previewHeight)
+            for y in 0..<previewHeight {
+                for x in 0..<previewWidth {
+                    small[y * previewWidth + x] =
+                        result.mcAverage[(2 * y) * MotionScene.width + 2 * x]
+                }
+            }
+            previewImage = AppModel.makeImage(small, width: previewWidth,
+                                              height: previewHeight)
+        } catch {
+            lines.append("エラー: \(error)")
+        }
+        let text = lines.joined(separator: "\n")
+        DispatchQueue.main.async {
+            self.logText = text
+            if let previewImage = previewImage {
+                self.preview = previewImage
+                self.previewCaption = "動き補償平均の結果（960x540）"
+            }
             self.busy = false
         }
     }
