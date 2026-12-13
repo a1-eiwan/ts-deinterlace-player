@@ -20,11 +20,11 @@ struct NNEDIConfig {
     var pscrn: Int = 2        // 0 = none, 2...4 = new prescreener levels 0...2
     var qual: Int = 1         // prototype supports qual=1 only
 
-    static let xdim = [8, 16, 32, 48, 8, 16, 32]
-    static let ydim = [6, 6, 6, 6, 4, 4, 4]
+    static let xdimTable = [8, 16, 32, 48, 8, 16, 32]
+    static let ydimTable = [6, 6, 6, 6, 4, 4, 4]
     static let nnsTable = [16, 32, 64, 128, 256]
-    var xdim: Int { Self.xdim[nsizeIdx] }
-    var ydim: Int { Self.ydim[nsizeIdx] }
+    var xdim: Int { Self.xdimTable[nsizeIdx] }
+    var ydim: Int { Self.ydimTable[nsizeIdx] }
     var nns: Int { Self.nnsTable[nnsIdx] }
     var filterSize: Int { xdim * ydim }
 }
@@ -99,7 +99,7 @@ struct NNEDIWeights {
             for nnsIdx in 0..<5 {
                 for nsizeIdx in 0..<7 {
                     let nns = NNEDIConfig.nnsTable[nnsIdx]
-                    let fs = NNEDIConfig.xdim[nsizeIdx] * NNEDIConfig.ydim[nsizeIdx]
+                    let fs = NNEDIConfig.xdimTable[nsizeIdx] * NNEDIConfig.ydimTable[nsizeIdx]
                     var sm1 = take(nns * fs); var el1 = take(nns * fs)
                     var smb1 = take(nns); let elb1 = take(nns)
                     _ = take(nns * fs); _ = take(nns * fs) // q2 weights

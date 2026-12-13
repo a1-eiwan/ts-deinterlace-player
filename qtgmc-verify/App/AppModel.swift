@@ -28,8 +28,8 @@ loadStoredWeightsIfPresent()
 }
 
 private func storedWeightsURL() -> URL {
-let docs = FileManager.default.urls(for:.documentDirectory,
-in:.userDomainMask)[0]
+let docs = FileManager.default.urls(for: .documentDirectory,
+in: .userDomainMask)[0]
 return docs.appendingPathComponent("nnedi3_weights.bin")
 }
 
@@ -44,11 +44,11 @@ return hex
 
 /// Returns nil when valid, otherwise an error message.
 static func verifyWeights(_ data: Data) -> String? {
-if data.count!= expectedBytes {
+if data.count != expectedBytes {
 return "サイズ不一致: \(data.count) バイト（期待 \(expectedBytes)）"
 }
 let hash = sha256Hex(data)
-if hash!= expectedSHA256 {
+if hash != expectedSHA256 {
 return "SHA-256 不一致: \(hash)"
 }
 return nil
@@ -56,7 +56,7 @@ return nil
 
 private func loadStoredWeightsIfPresent() {
 let url = storedWeightsURL()
-guard FileManager.default.fileExists(atPath: url.path) else { return}
+guard FileManager.default.fileExists(atPath: url.path) else { return }
 do {
 let data = try Data(contentsOf: url)
 if let problem = Self.verifyWeights(data) {
@@ -83,7 +83,7 @@ busy = false
 return
 }
 do {
-try data.write(to: storedWeightsURL(), options:.atomic)
+try data.write(to: storedWeightsURL(), options: .atomic)
 try installEngine(data: data)
 weightsStatus = "重み: 取得済み・検証OK（\(source)）"
 weightsReady = true
@@ -94,7 +94,7 @@ busy = false
 }
 
 func downloadWeights() {
-guard!busy else { return}
+guard !busy else { return }
 busy = true
 weightsStatus = "重み: ダウンロード中…"
 guard let url = URL(string: Self.weightsURLString) else {
@@ -121,10 +121,10 @@ task.resume()
 }
 
 func importWeights(from url: URL) {
-guard!busy else { return}
+guard !busy else { return }
 busy = true
 weightsStatus = "重み: ファイル読み込み中…"
-DispatchQueue.global(qos:.userInitiated).async {
+DispatchQueue.global(qos: .userInitiated).async {
 let scoped = url.startAccessingSecurityScopedResource()
 var data: Data? = nil
 var failure: String? = nil
@@ -133,12 +133,12 @@ data = try Data(contentsOf: url)
 } catch {
 failure = "\(error)"
 }
-if scoped { url.stopAccessingSecurityScopedResource()}
+if scoped { url.stopAccessingSecurityScopedResource() }
 DispatchQueue.main.async {
 if let data = data {
 self.acceptWeights(data: data, source: "ファイル選択")
 } else {
-self.weightsStatus = "重み: 読み込み失敗 \(failure?? "不明")"
+self.weightsStatus = "重み: 読み込み失敗 \(failure ?? "不明")"
 self.busy = false
 }
 }
@@ -148,10 +148,10 @@ self.busy = false
 // MARK: - Verification run (golden vectors + synthetic chart)
 
 func runVerification() {
-guard!busy, let engine = engine else { return}
+guard !busy, let engine = engine else { return }
 busy = true
 logText = "照合・合成画像テスト実行中…"
-DispatchQueue.global(qos:.userInitiated).async {
+DispatchQueue.global(qos: .userInitiated).async {
 var lines: [String] = []
 var previewImage: UIImage? = nil
 do {
@@ -179,7 +179,7 @@ let goldenOK = maxErr < 0.05
 && abs(checksum - TestPatterns.goldenChecksum) < 1.0
 && counts.0 == TestPatterns.goldenCubicCount
 && counts.1 == TestPatterns.goldenPredictorCount
-lines.append("" + (goldenOK? "合格": "不合格"))
+lines.append("GoldenVectors照合: " + (goldenOK ? "合格" : "不合格"))
 lines.append(String(format: "サンプル最大誤差: %.4f（許容 0.05）", Double(maxErr)))
 lines.append(String(format: "チェックサム: %.3f（期待 %.3f）",
 checksum, TestPatterns.goldenChecksum))
@@ -212,13 +212,13 @@ let total = chartCounts.0 + chartCounts.1
 let passRate = total > 0
 ? 100.0 * Double(chartCounts.1) / Double(total): 0
 lines.append("")
-lines.append("")
+lines.append("合成チャート 960x540:")
 lines.append(String(format: "RMSE（欠落ライン）: %.3f", rmse))
 lines.append(String(format: "prescreener通過率: %.1f%%（predictor %d / 全 %d）",
 passRate, chartCounts.1, total))
 lines.append(String(format: "GPU時間: %.2f ms（960x270フィールド）",
 result.gpuSeconds * 1000.0))
-previewImage = Self.makeImage(result.output, width: width, height: height)
+previewImage = AppModel.makeImage(result.output, width: width, height: height)
 } catch {
 lines.append("エラー: \(error)")
 }
@@ -236,10 +236,10 @@ self.busy = false
 // MARK: - Benchmark (1920x540 field -> 1920x1080)
 
 func runBenchmark() {
-guard!busy, let engine = engine else { return}
+guard !busy, let engine = engine else { return }
 busy = true
 logText = "1080i相当ベンチマーク実行中…（1920x540フィールド、輝度のみ）"
-DispatchQueue.global(qos:.userInitiated).async {
+DispatchQueue.global(qos: .userInitiated).async {
 var lines: [String] = []
 do {
 let width = 1920
@@ -257,9 +257,9 @@ field: field, width: width, fieldHeight: 540,
 warmup: 3, iterations: 20)
 let ms = times.map { $0 * 1000.0}
 let avg = ms.reduce(0, +) / Double(ms.count)
-let minMs = ms.min()?? 0
+let minMs = ms.min() ?? 0
 let frameBudget = 1000.0 / 59.94
-lines.append("")
+lines.append("1080i相当ベンチ 1920x540→1920x1080、輝度のみ:")
 lines.append("素朴な1カーネル版（compaction未実装）＝時間は上限値")
 lines.append(String(format: "prescreener通過率: %.1f%%", passRate))
 lines.append(String(format: "GPU時間 平均: %.2f ms/フレーム（20回）", avg))
@@ -295,8 +295,8 @@ space: CGColorSpaceCreateDeviceRGB(),
 bitmapInfo: CGBitmapInfo(rawValue:
 CGImageAlphaInfo.premultipliedLast.rawValue),
 provider: provider, decode: nil,
-shouldInterpolate: false, intent:.defaultIntent)
-else { return nil}
+shouldInterpolate: false, intent: .defaultIntent)
+else { return nil }
 return UIImage(cgImage: cg)
 }
 }

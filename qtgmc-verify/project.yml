@@ -28,9 +28,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.qtgmcverify
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.1.1"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
@@ -38,3 +39,13 @@ targets:
         # nnedi3_weights.bin is intentionally NOT bundled (license unclear).
         # The app downloads it at runtime with size/SHA-256 verification,
         # or imports it via the document picker.
+
+schemes:
+  QTGMCVerify:
+    build:
+      targets:
+        QTGMCVerify: all
+    run:
+      config: Release
+    archive:
+      config: Release

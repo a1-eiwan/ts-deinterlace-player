@@ -36,6 +36,15 @@ jobs:
           xcodebuild -version 2>&1 | tee /tmp/cilogs/version.log
           xcode-select -p 2>&1 | tee -a /tmp/cilogs/version.log
 
+      # Xcode 26 から Metal コンパイラは別コンポーネント。未導入だと
+      # .metal のビルドが "missing Metal Toolchain" で落ちるため先に確保する
+      # （導入済みなら --version が通って即終了する）。
+      - name: Ensure Metal Toolchain
+        run: |
+          xcrun -sdk iphoneos metal --version 2>&1 | tee /tmp/cilogs/metal-toolchain.log || \
+            xcodebuild -downloadComponent MetalToolchain 2>&1 | tee -a /tmp/cilogs/metal-toolchain.log
+          xcrun -sdk iphoneos metal --version 2>&1 | tee -a /tmp/cilogs/metal-toolchain.log
+
       - name: Build QTGMCVerify (unsigned, generic iOS device)
         run: |
           set -o pipefail
@@ -49,8 +58,10 @@ jobs:
             2>&1 | tee /tmp/cilogs/build.log
           echo "scheme exit: ${PIPESTATUS[0]}" | tee -a /tmp/cilogs/build.log
 
-      # 失敗時に error: 行を実行サマリーへ出す（未認証でも読めるように）
-      - name: Show build errors in summary
+      # 失敗時に error: 行を実行サマリーへ出し、さらに ::error:: annotation
+      # としても出す（annotation は未認証 API でも読める。サマリー本文は
+      # 未認証では読めなかったため）。
+      - name: Show build errors in summary and annotations
         if: failure()
         run: |
           {
@@ -63,6 +74,16 @@ jobs:
             tail -n 50 /tmp/cilogs/build.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          grep "error:" /tmp/cilogs/build.log | head -n 10 | while IFS= read -r line; do
+            esc=$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')
+            echo "::error::$esc"
+          done
+          if ! grep -q "error:" /tmp/cilogs/build.log; then
+            tail -n 5 /tmp/cilogs/build.log | while IFS= read -r line; do
+              esc=$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')
+              echo "::error::build log tail: $esc"
+            done
+          fi
 
       - name: Collect .app and package unsigned .ipa
         run: |

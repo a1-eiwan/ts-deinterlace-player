@@ -1,6 +1,6 @@
 # QTGMC検証 (QTGMCVerify)
 
-nnedi3 Metal 実装の検証用アプリ v0.1.0。本体プレイヤーとは別アプリ。
+nnedi3 Metal 実装の検証用アプリ v0.1.1。本体プレイヤーとは別アプリ。
 
 目的:
 - GoldenVectors 照合による Metal 実装の正しさ確認
