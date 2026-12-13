@@ -44,7 +44,10 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     }
 
     private let engine: NNEDIMetalEngine
-    private let device: MTLDevice
+    // Internal (not private) so PipelineMetalView can hand the SAME
+    // device to MTKView; a separately created device could mismatch
+    // the queue / buffers used for rendering.
+    let device: MTLDevice
     private let queue: MTLCommandQueue
     private let genPipeline: MTLComputePipelineState
     private let expandPipeline: MTLComputePipelineState
@@ -83,6 +86,11 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private var frameCount = 0
     private var droppedCount = 0
     private var recentDrawTimes: [TimeInterval] = []
+    // Diagnostics (v0.5.1 black-screen fix): draw() call count and
+    // in-flight semaphore wait failures, shown in the stats text so a
+    // stalled pipeline is visible immediately.
+    private var drawCount = 0
+    private var waitFailCount = 0
 
     struct PipelineParams {
         var width: UInt32
@@ -187,9 +195,25 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         frameCount = 0
         droppedCount = 0
         recentDrawTimes = []
+        drawCount = 0
+        waitFailCount = 0
         startTime = CACurrentMediaTime()
         lastDrawTime = 0
         statsLock.unlock()
+    }
+
+    /// Start/stop entry point used by the view. Updates the stats
+    /// text immediately so the screen never sits on the initial
+    /// "停止中" after pressing 再生開始 (v0.5.1).
+    func setRunning(_ newValue: Bool) {
+        if newValue && !running {
+            resetStats()
+            statsText = "再生開始…（draw待ち）"
+        }
+        running = newValue
+        if !newValue {
+            updateStatsText()
+        }
     }
 
     private func record(_ times: inout [Double], _ seconds: Double) {
@@ -218,6 +242,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let dropped = droppedCount
         let draws = recentDrawTimes
         let start = startTime
+        let drawCalls = drawCount
+        let waitFails = waitFailCount
         statsLock.unlock()
         func avgMax(_ values: [Double]) -> (Double, Double) {
             guard !values.isEmpty else { return (0, 0) }
@@ -243,11 +269,13 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 + "GPU nnedi+変換 平均 %.2f ms / 最大 %.2f ms\n"
                 + "GPU 動き補償 平均 %.2f ms / 最大 %.2f ms\n"
                 + "GPU 合計（nnedi+動き）平均 %.2f ms（予算の %.1f%%）\n"
-                + "thermalState: %@",
+                + "thermalState: %@\n"
+                + "診断: draw %d 回 / inFlight待ち失敗 %d 回",
             mode.rawValue, elapsed, frames, dropped, fps,
             genAvg, genMax, nnediAvg, nnediMax,
             motionAvg, motionMax, totalAvg,
-            totalAvg / budget * 100.0, thermalString())
+            totalAvg / budget * 100.0, thermalString(),
+            drawCalls, waitFails)
     }
 
     private func encodeGen(_ commandBuffer: MTLCommandBuffer,
@@ -413,11 +441,23 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        statsLock.lock()
+        drawCount += 1
+        let drawCalls = drawCount
+        statsLock.unlock()
         guard let drawable = view.currentDrawable,
               let descriptor = view.currentRenderPassDescriptor else {
+            // Keep the stats text alive even if no drawable arrives,
+            // so a stalled pipeline is diagnosable on screen.
+            if running && drawCalls % 30 == 0 {
+                DispatchQueue.main.async { [weak self] in
+                    self?.updateStatsText()
+                }
+            }
             return
         }
         let now = CACurrentMediaTime()
+        var acquiredInFlight = false
         if running {
             statsLock.lock()
             if startTime == 0 { startTime = now }
@@ -437,6 +477,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             statsLock.unlock()
 
             if inFlight.wait(timeout: .now()) == .success {
+                acquiredInFlight = true
                 fieldIndex += 1
                 let index = fieldIndex
                 let slot = index % 3
@@ -502,7 +543,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 frameCount += 1
                 let frames = frameCount
                 statsLock.unlock()
-                if frames % 30 == 0 {
+                if frames % 15 == 0 {
                     DispatchQueue.main.async { [weak self] in
                         self?.updateStatsText()
                     }
@@ -510,14 +551,20 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             } else {
                 statsLock.lock()
                 droppedCount += 1
+                waitFailCount += 1
                 statsLock.unlock()
+                if drawCalls % 30 == 0 {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.updateStatsText()
+                    }
+                }
             }
         }
 
         guard let renderCB = queue.makeCommandBuffer(),
               let encoder = renderCB.makeRenderCommandEncoder(
                 descriptor: descriptor) else {
-            if running { inFlight.signal() }
+            if acquiredInFlight { inFlight.signal() }
             return
         }
         // Letterbox 16:9 into the drawable.
@@ -549,7 +596,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                                vertexCount: 3)
         encoder.endEncoding()
         renderCB.present(drawable)
-        if running {
+        if acquiredInFlight {
             renderCB.addCompletedHandler { [weak self] _ in
                 self?.inFlight.signal()
             }
@@ -560,21 +607,29 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
 
 struct PipelineMetalView: UIViewRepresentable {
     let renderer: PipelineRenderer
+    // `running` MUST be a stored value property here (v0.5.1 fix).
+    // In v0.5.0 the only stored property was the renderer reference,
+    // so SwiftUI's representable diffing saw an unchanged value when
+    // running toggled and never called updateUIView; MTKView stayed
+    // isPaused=true, draw() was never called, and the screen stayed
+    // black with the stats text frozen at its initial value.
+    let running: Bool
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
-        view.device = MTLCreateSystemDefaultDevice()
+        // Same device as the renderer's queue/buffers.
+        view.device = renderer.device
         view.delegate = renderer
         view.colorPixelFormat = .bgra8Unorm
         view.preferredFramesPerSecond = 60
         view.enableSetNeedsDisplay = false
-        view.isPaused = !renderer.running
+        view.isPaused = !running
         view.backgroundColor = .black
         return view
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
-        view.isPaused = !renderer.running
+        view.isPaused = !running
     }
 }
 
@@ -593,15 +648,16 @@ struct PipelineView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("連続再生パイプライン v0.5.0")
+                Text("連続再生パイプライン v0.5.1")
                     .font(.headline)
                 Spacer()
                 Button("閉じる") {
-                    renderer.running = false
+                    renderer.setRunning(false)
                     dismiss()
                 }
             }
-            PipelineMetalView(renderer: renderer)
+            PipelineMetalView(renderer: renderer,
+                              running: renderer.running)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(Color.black)
             Picker("モード", selection: $renderer.mode) {
@@ -612,10 +668,7 @@ struct PipelineView: View {
             .pickerStyle(.segmented)
             HStack(spacing: 16) {
                 Button(renderer.running ? "停止" : "再生開始") {
-                    if !renderer.running {
-                        renderer.resetStats()
-                    }
-                    renderer.running.toggle()
+                    renderer.setRunning(!renderer.running)
                 }
                 Button("統計リセット") {
                     renderer.resetStats()
@@ -636,7 +689,7 @@ struct PipelineView: View {
         }
         .padding()
         .onDisappear {
-            renderer.running = false
+            renderer.setRunning(false)
         }
     }
 }
