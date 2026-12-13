@@ -26,6 +26,16 @@ final class MPVViewController: UIViewController {
     /// 起動直後に適用する vf（設定のデフォルト解除方式）。nil なら bwdif 60fps。
     var initialVF: String?
 
+    /// mpv が映像出力構築時に読み取った drawableSize。
+    /// MPVKit の MoltenVK コンテキストは drawableSize を映像出力構築時にしか
+    /// 読まず、その後のリサイズを通知しない（mpvkit/MPVKit#3）。
+    /// そのためレイヤーのサイズだけ追随させても、mpv は回転前のサイズで
+    /// 描き続け、横向きでは映像が左下の小さい矩形に切り取られて見える。
+    /// サイズが変わったら映像出力を再構築して読み直させる必要がある。
+    private var configuredDrawableSize: CGSize = .zero
+    private var reconfigWorkItem: DispatchWorkItem?
+    private let reconfigQueue = DispatchQueue(label: "mpv.vo-reconfig", qos: .userInitiated)
+
     // 縦・横両対応（端末回転に追従）
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         [.portrait, .landscapeLeft, .landscapeRight]
@@ -51,10 +61,15 @@ final class MPVViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
+        // 再構築までの短い間、旧サイズの絵が歪まずに収まるようにする
+        metalLayer.contentsGravity = .resizeAspect
         view.layer.addSublayer(metalLayer)
         updateMetalLayerSize()
+        // mpv 構築時点のサイズを「mpv が知っているサイズ」として記録する
+        configuredDrawableSize = metalLayer.drawableSize
 
         setupMpv()
         if let url = playUrl {
@@ -68,9 +83,10 @@ final class MPVViewController: UIViewController {
     }
 
     /// Metalレイヤーを現在のビューサイズへ追随させる。
-    /// frame だけ更新して drawableSize（ピクセルサイズ）が回転前のまま残ると、
-    /// 縦向きで再生開始→横向きで映像が引き伸ばされて崩れる。
     /// bounds が確定するたびに contentsScale と drawableSize も合わせて更新する。
+    /// ただし mpv は drawableSize を映像出力構築時にしか読まないため、
+    /// レイヤーの追随だけでは不十分で、サイズ変化時は映像出力の再構築が要る
+    /// （v0.3.1 はレイヤー追随のみで直らなかった）。
     private func updateMetalLayerSize() {
         let bounds = view.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
@@ -85,6 +101,51 @@ final class MPVViewController: UIViewController {
         if abs(metalLayer.drawableSize.width - drawableSize.width) > 1
             || abs(metalLayer.drawableSize.height - drawableSize.height) > 1 {
             metalLayer.drawableSize = drawableSize
+        }
+        scheduleVideoOutputReconfigIfNeeded()
+    }
+
+    /// mpv が知っているサイズと現在の drawableSize が食い違っていたら、
+    /// サイズが落ち着いた頃に映像出力を再構築して読み直させる。
+    /// 回転アニメーション中はレイアウトが連続するため、最後の変化から
+    /// 200ms 待って1回だけ実行する（デバウンス）。
+    private func scheduleVideoOutputReconfigIfNeeded() {
+        guard mpv != nil else { return }
+        let current = metalLayer.drawableSize
+        guard current.width > 1, current.height > 1 else { return }
+        guard abs(current.width - configuredDrawableSize.width) > 1
+            || abs(current.height - configuredDrawableSize.height) > 1 else {
+            reconfigWorkItem?.cancel()
+            reconfigWorkItem = nil
+            return
+        }
+        reconfigWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.reconfigureVideoOutput()
+        }
+        reconfigWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: workItem)
+    }
+
+    /// vid を no→auto と切り替えて映像出力を作り直し、
+    /// mpv に新しい drawableSize を読み直させる。
+    /// バックグラウンド復帰時の黒画面対策と同じ経路。
+    /// 再生位置・一時停止・vf・アスペクト比等のプロパティは保持される。
+    private func reconfigureVideoOutput() {
+        reconfigWorkItem = nil
+        guard let mpv else { return }
+        // バックグラウンド中は enterBackground が vid=no にしているため触らない。
+        // 前景復帰時に vid=auto で再構築され、その時点で新サイズが読まれる。
+        guard UIApplication.shared.applicationState == .active else { return }
+        let current = metalLayer.drawableSize
+        guard abs(current.width - configuredDrawableSize.width) > 1
+            || abs(current.height - configuredDrawableSize.height) > 1 else { return }
+        configuredDrawableSize = current
+        // 書き込み順序を保証するため直列キューで実行（メインスレッドを塞がない）
+        reconfigQueue.async { [weak self] in
+            guard let self, self.mpv != nil else { return }
+            self.checkError(mpv_set_property_string(mpv, "vid", "no"))
+            self.checkError(mpv_set_property_string(mpv, "vid", "auto"))
         }
     }
 
@@ -166,6 +227,10 @@ final class MPVViewController: UIViewController {
 
     @objc private func enterForeground() {
         if let mpv { checkError(mpv_set_option_string(mpv, "vid", "auto")) }
+        // vid=auto で映像出力が再構築され現在のサイズが読まれるため、
+        // 記録も合わせておく（不要な再構築を避ける）
+        updateMetalLayerSize()
+        configuredDrawableSize = metalLayer.drawableSize
         // 自動再開はしない（ユーザーが再生ボタンを押す）
     }
 
