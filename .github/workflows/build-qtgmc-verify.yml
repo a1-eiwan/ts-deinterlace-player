@@ -1,0 +1,100 @@
+name: Build QTGMCVerify iOS app (unsigned)
+
+# Verification app only. Deliberately NOT triggered by main pushes or
+# v* tags so it never interferes with the main player build (build.yml).
+on:
+  workflow_dispatch:
+  push:
+    tags: ['qtgmc-v*']
+
+jobs:
+  build:
+    runs-on: macos-26
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: qtgmc-verify
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare log dir
+        run: mkdir -p /tmp/cilogs
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen 2>&1 | tee /tmp/cilogs/xcodegen-install.log
+          xcodegen --version 2>&1 | tee -a /tmp/cilogs/xcodegen-install.log
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate 2>&1 | tee /tmp/cilogs/xcodegen.log
+          ls -la 2>&1 | tee -a /tmp/cilogs/xcodegen.log
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version 2>&1 | tee /tmp/cilogs/version.log
+          xcode-select -p 2>&1 | tee -a /tmp/cilogs/version.log
+
+      - name: Build QTGMCVerify (unsigned, generic iOS device)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project QTGMCVerify.xcodeproj \
+            -scheme QTGMCVerify \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DD \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            2>&1 | tee /tmp/cilogs/build.log
+          echo "scheme exit: ${PIPESTATUS[0]}" | tee -a /tmp/cilogs/build.log
+
+      # 失敗時に error: 行を実行サマリーへ出す（未認証でも読めるように）
+      - name: Show build errors in summary
+        if: failure()
+        run: |
+          {
+            echo "## Build errors (error: lines)"
+            echo '```'
+            grep -n "error:" /tmp/cilogs/build.log | head -n 50 || true
+            echo '```'
+            echo "## Build log tail (last 50 lines)"
+            echo '```'
+            tail -n 50 /tmp/cilogs/build.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect .app and package unsigned .ipa
+        run: |
+          mkdir -p artifacts Payload
+          cp -R build/DD/Build/Products/Release-iphoneos/QTGMCVerify.app Payload/
+          zip -qry artifacts/QTGMCVerify-unsigned.ipa Payload
+          ls -la artifacts
+          # 重みファイルが同梱されていないことを確認
+          if unzip -l artifacts/QTGMCVerify-unsigned.ipa | grep -i "nnedi3_weights"; then
+            echo "ERROR: weights file must not be bundled" >&2
+            exit 1
+          fi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qtgmc-verify-build-log
+          path: /tmp/cilogs/*.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qtgmc-verify-ios-unsigned
+          path: qtgmc-verify/artifacts
+          if-no-files-found: error
+
+      - name: Publish release with .ipa (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" artifacts/QTGMCVerify-unsigned.ipa \
+            --title "${{ github.ref_name }}" \
+            --notes "Unsigned QTGMCVerify iOS build (nnedi3 Metal verification). Install via LiveContainer / SideStore. Weights are not bundled; the app downloads them at runtime with SHA-256 verification."
