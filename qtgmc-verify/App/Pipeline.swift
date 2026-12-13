@@ -3,6 +3,7 @@ import Metal
 import MetalKit
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Continuous playback pipeline prototype (v0.5.0).
 ///
@@ -31,6 +32,22 @@ enum PipelineMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Field source for the pipeline (v0.6.0). The synthetic GPU scene
+/// stays for comparison; the TS sources decode real MPEG-TS with
+/// libavcodec (see TSDecoder.swift) and feed decoded luma fields
+/// into the same nnedi -> motion-compensation pipeline. Bundled
+/// synthetic TS files (MPEG-2 and H.264 MBAFF, both 1920x1080i
+/// top-field-first) let the decode path be checked with no file;
+/// the document picker accepts a real recording so the prescreener
+/// pass rate and decode cost can be measured on real material.
+enum PipelineSource: String, CaseIterable, Identifiable {
+    case synthetic = "合成生成"
+    case bundledMPEG2 = "内蔵MPEG2"
+    case bundledH264 = "内蔵H264"
+    case file = "ファイル"
+    var id: String { rawValue }
+}
+
 final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     static let width = 1920
     static let fieldHeight = 540
@@ -42,6 +59,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     @Published var mode: PipelineMode = .nnediMC {
         didSet { ringCount = 0 }
     }
+    @Published var source: PipelineSource = .synthetic
+    @Published var fileName: String = "（未選択）"
 
     private let engine: NNEDIMetalEngine
     // Internal (not private) so PipelineMetalView can hand the SAME
@@ -50,6 +69,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     let device: MTLDevice
     private let queue: MTLCommandQueue
     private let genPipeline: MTLComputePipelineState
+    private let extractPipeline: MTLComputePipelineState
     private let expandPipeline: MTLComputePipelineState
     private let convertPipeline: MTLComputePipelineState
     private let downsamplePipeline: MTLComputePipelineState
@@ -60,7 +80,14 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private let fieldBuffer: MTLBuffer
     private let bobbedBuffer: MTLBuffer
     private let expandedBuffer: MTLBuffer
-    private let compactBuffers: NNEDIMetalEngine.CompactBuffers
+    // Rotating compaction scratch sets (v0.6.0): the pass-rate
+    // counter is snapshotted per frame and read back in the
+    // completion handler, so sets must not be reused immediately.
+    private var compactSets: [NNEDIMetalEngine.CompactBuffers] = []
+    private var passSnapshots: [MTLBuffer] = []
+    // Rotating uint8 staging for decoded luma frames (CPU-written,
+    // GPU-read; rotation matches the in-flight limit).
+    private var stagingBuffers: [MTLBuffer] = []
     // Ring of bobbed frames as half 1920x1088 plus pyramid levels.
     // ringLevels[slot][level], level 0 is the frame itself.
     private var ringLevels: [[MTLBuffer]] = []
@@ -91,6 +118,26 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     // stalled pipeline is visible immediately.
     private var drawCount = 0
     private var waitFailCount = 0
+    // v0.6.0 TS decode statistics (guarded by statsLock).
+    private var decodeTimes: [Double] = []
+    private var passRates: [Double] = []
+    private var underrunCount = 0
+    private var loopCount = 0
+    private var sourceInfoText = ""
+
+    // TS producer state. A background queue decodes ahead into a
+    // bounded frame queue; draw() consumes one field per vsync
+    // (two fields per decoded frame, field order from metadata).
+    private let producerQueue = DispatchQueue(
+        label: "qtgmc.tsdecode", qos: .userInitiated)
+    private let frameCondition = NSCondition()
+    private var frameQueue: [TSDecodedFrame] = []
+    private var producerGeneration = 0
+    private var fileURL: URL?
+    private var fileAccessHeld = false
+    private var currentFrame: TSDecodedFrame?
+    private var nextParity: Int? // parity of the pending second field
+    private var topFieldFirst = true
 
     struct PipelineParams {
         var width: UInt32
@@ -104,6 +151,14 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         var height: UInt32
         var uvScale: SIMD2<Float>
         var uvOffset: SIMD2<Float>
+    }
+
+    struct ExtractParams {
+        var srcWidth: UInt32
+        var srcHeight: UInt32
+        var parity: UInt32
+        var dstWidth: UInt32
+        var dstFieldHeight: UInt32
     }
 
     init(engine: NNEDIMetalEngine) throws {
@@ -122,6 +177,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             return try device.makeComputePipelineState(function: fn)
         }
         genPipeline = try compute("pipelineGenField")
+        extractPipeline = try compute("pipelineExtractField")
         expandPipeline = try compute("pipelineExpandField")
         convertPipeline = try compute("pipelineFloatToHalfPad")
         downsamplePipeline = try compute("motionDownsample2x")
@@ -156,8 +212,16 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         expandedBuffer = try makeBuffer(w * PipelineRenderer.frameHeight
                                         * floatSize)
         displayBuffer = expandedBuffer
-        compactBuffers = try engine.makeCompactBuffers(
-            width: w, fieldHeight: PipelineRenderer.fieldHeight)
+        for _ in 0..<4 {
+            compactSets.append(try engine.makeCompactBuffers(
+                width: w, fieldHeight: PipelineRenderer.fieldHeight))
+            passSnapshots.append(try makeBuffer(
+                MemoryLayout<UInt32>.stride))
+        }
+        for _ in 0..<3 {
+            stagingBuffers.append(try makeBuffer(
+                w * PipelineRenderer.frameHeight))
+        }
         for _ in 0..<3 {
             var levels: [MTLBuffer] = []
             for level in 0..<3 {
@@ -192,8 +256,12 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         genTimes = []
         nnediTimes = []
         motionTimes = []
+        decodeTimes = []
+        passRates = []
         frameCount = 0
         droppedCount = 0
+        underrunCount = 0
+        loopCount = 0
         recentDrawTimes = []
         drawCount = 0
         waitFailCount = 0
@@ -209,11 +277,187 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         if newValue && !running {
             resetStats()
             statsText = "再生開始…（draw待ち）"
+            if source != .synthetic {
+                startProducer()
+            }
         }
         running = newValue
         if !newValue {
+            stopProducer()
             updateStatsText()
         }
+    }
+
+    /// Source picker entry point. Restarts the TS producer when
+    /// already running so the switch takes effect immediately.
+    func setSource(_ newSource: PipelineSource) {
+        source = newSource
+        ringCount = 0
+        currentFrame = nil
+        nextParity = nil
+        frameCondition.lock()
+        frameQueue = []
+        frameCondition.broadcast()
+        frameCondition.unlock()
+        if running {
+            if newSource == .synthetic {
+                stopProducer()
+            } else {
+                startProducer()
+            }
+        }
+    }
+
+    /// Document-picker entry point for a real TS recording. The
+    /// security-scoped access is held while the file is selected.
+    func setFileURL(_ url: URL) {
+        if fileAccessHeld, let old = fileURL {
+            old.stopAccessingSecurityScopedResource()
+            fileAccessHeld = false
+        }
+        fileURL = url
+        fileAccessHeld = url.startAccessingSecurityScopedResource()
+        fileName = url.lastPathComponent
+        setSource(.file)
+    }
+
+    private func tsPathForSource() -> String? {
+        switch source {
+        case .synthetic:
+            return nil
+        case .bundledMPEG2:
+            return Bundle.main.url(forResource: "synth_mpeg2",
+                                   withExtension: "ts")?.path
+        case .bundledH264:
+            return Bundle.main.url(forResource: "synth_h264",
+                                   withExtension: "ts")?.path
+        case .file:
+            return fileURL?.path
+        }
+    }
+
+    private func setSourceInfo(_ text: String) {
+        statsLock.lock()
+        sourceInfoText = text
+        statsLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.updateStatsText()
+        }
+    }
+
+    private func startProducer() {
+        stopProducer()
+        guard let path = tsPathForSource() else {
+            setSourceInfo("素材: ファイル未選択")
+            return
+        }
+        frameCondition.lock()
+        producerGeneration += 1
+        let generation = producerGeneration
+        frameQueue = []
+        frameCondition.unlock()
+        currentFrame = nil
+        nextParity = nil
+        setSourceInfo("素材: デコード開始…")
+        producerQueue.async { [weak self] in
+            self?.producerLoop(path: path, generation: generation)
+        }
+    }
+
+    private func stopProducer() {
+        frameCondition.lock()
+        producerGeneration += 1
+        frameQueue = []
+        frameCondition.broadcast()
+        frameCondition.unlock()
+    }
+
+    private func producerIsCurrent(_ generation: Int) -> Bool {
+        frameCondition.lock()
+        let current = generation == producerGeneration
+        frameCondition.unlock()
+        return current
+    }
+
+    /// Decode-ahead loop. Loops the file at EOF (reopen) so a short
+    /// bundled clip or a short recording can run for minutes.
+    private func producerLoop(path: String, generation: Int) {
+        while producerIsCurrent(generation) {
+            let decoder = TSDecoder(path: path)
+            do {
+                try decoder.open()
+            } catch {
+                setSourceInfo("素材: デコード開始失敗 \(error)")
+                return
+            }
+            if let info = decoder.info {
+                DispatchQueue.main.async { [weak self] in
+                    self?.topFieldFirst = info.topFieldFirst
+                }
+                setSourceInfo("素材: \(info.summary)（SWデコード）")
+            }
+            var reachedEOF = false
+            while producerIsCurrent(generation) {
+                // Wait while the queue is full.
+                frameCondition.lock()
+                while frameQueue.count >= 12
+                        && generation == producerGeneration {
+                    frameCondition.wait()
+                }
+                let stillCurrent = generation == producerGeneration
+                frameCondition.unlock()
+                if !stillCurrent {
+                    break
+                }
+                guard let decoded = decoder.nextFrame() else {
+                    if let fatal = decoder.fatalError {
+                        setSourceInfo("素材: デコード失敗 \(fatal)")
+                        decoder.close()
+                        return
+                    }
+                    reachedEOF = true
+                    break
+                }
+                statsLock.lock()
+                record(&decodeTimes, decoded.decodeMs / 1000.0)
+                statsLock.unlock()
+                frameCondition.lock()
+                frameQueue.append(decoded.frame)
+                frameCondition.unlock()
+            }
+            decoder.close()
+            if reachedEOF && producerIsCurrent(generation) {
+                statsLock.lock()
+                loopCount += 1
+                statsLock.unlock()
+            }
+        }
+    }
+
+    /// Next field to display: second field of the current frame if
+    /// pending, otherwise the first field of the next queued frame.
+    /// Returns nil (and counts an underrun) when decode cannot
+    /// keep up; the caller keeps showing the previous frame.
+    private func nextTSField() -> (frame: TSDecodedFrame, parity: Int)? {
+        if let frame = currentFrame, let parity = nextParity {
+            nextParity = nil
+            return (frame, parity)
+        }
+        frameCondition.lock()
+        let queued = frameQueue.isEmpty ? nil : frameQueue.removeFirst()
+        frameCondition.broadcast()
+        frameCondition.unlock()
+        guard let frame = queued else {
+            statsLock.lock()
+            underrunCount += 1
+            droppedCount += 1
+            statsLock.unlock()
+            return nil
+        }
+        currentFrame = frame
+        let firstParity = topFieldFirst ? 0 : 1
+        nextParity = 1 - firstParity
+        return (frame, firstParity)
     }
 
     private func record(_ times: inout [Double], _ seconds: Double) {
@@ -238,8 +482,13 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let gen = genTimes
         let nnedi = nnediTimes
         let motion = motionTimes
+        let decode = decodeTimes
+        let pass = passRates
         let frames = frameCount
         let dropped = droppedCount
+        let underruns = underrunCount
+        let loops = loopCount
+        let info = sourceInfoText
         let draws = recentDrawTimes
         let start = startTime
         let drawCalls = drawCount
@@ -254,6 +503,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let (genAvg, genMax) = avgMax(gen)
         let (nnediAvg, nnediMax) = avgMax(nnedi)
         let (motionAvg, motionMax) = avgMax(motion)
+        let (decodeAvg, decodeMax) = avgMax(decode)
+        let (passAvg, passMax) = avgMax(pass)
         let totalAvg = nnediAvg + motionAvg
         var fps = 0.0
         if draws.count > 10, let first = draws.first,
@@ -262,20 +513,34 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         }
         let elapsed = start > 0 ? CACurrentMediaTime() - start : 0
         let budget = 16.68
-        statsText = String(
-            format: "モード: %@\n経過 %.0f 秒 / 表示 %d フレーム"
+        var text = ""
+        if source != .synthetic && !info.isEmpty {
+            text += info + "\n"
+        }
+        text += String(
+            format: "モード: %@ / 素材: %@\n経過 %.0f 秒 / 表示 %d フレーム"
                 + " / ドロップ %d\n表示fps（直近）: %.2f\n"
-                + "GPU 生成 平均 %.2f ms / 最大 %.2f ms（別計上）\n"
+                + "GPU 生成/抽出 平均 %.2f ms / 最大 %.2f ms（別計上）\n"
                 + "GPU nnedi+変換 平均 %.2f ms / 最大 %.2f ms\n"
                 + "GPU 動き補償 平均 %.2f ms / 最大 %.2f ms\n"
                 + "GPU 合計（nnedi+動き）平均 %.2f ms（予算の %.1f%%）\n"
-                + "thermalState: %@\n"
-                + "診断: draw %d 回 / inFlight待ち失敗 %d 回",
-            mode.rawValue, elapsed, frames, dropped, fps,
+                + "prescreener通過率（直近平均）: %.1f%% / 最大 %.1f%%\n",
+            mode.rawValue, source.rawValue, elapsed, frames, dropped, fps,
             genAvg, genMax, nnediAvg, nnediMax,
             motionAvg, motionMax, totalAvg,
-            totalAvg / budget * 100.0, thermalString(),
-            drawCalls, waitFails)
+            totalAvg / budget * 100.0, passAvg, passMax)
+        if source != .synthetic {
+            text += String(
+                format: "デコードCPU 平均 %.2f ms/フレーム / 最大 %.2f ms"
+                    + "（29.97fps素材は2フィールド分）\n"
+                    + "供給不足 %d 回 / ループ %d 回\n",
+                decodeAvg, decodeMax, underruns, loops)
+        }
+        text += String(
+            format: "thermalState: %@\n"
+                + "診断: draw %d 回 / inFlight待ち失敗 %d 回",
+            thermalString(), drawCalls, waitFails)
+        statsText = text
     }
 
     private func encodeGen(_ commandBuffer: MTLCommandBuffer,
@@ -298,20 +563,61 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
         encoder.endEncoding()
         if mode == .none {
-            guard let expand = commandBuffer.makeComputeCommandEncoder()
-            else { return }
-            expand.setComputePipelineState(expandPipeline)
-            expand.setBuffer(fieldBuffer, offset: 0, index: 0)
-            expand.setBuffer(expandedBuffer, offset: 0, index: 1)
-            expand.setBytes(&params,
-                            length: MemoryLayout<PipelineParams>.stride,
-                            index: 2)
-            let expandGrid = MTLSize(
-                width: (PipelineRenderer.width + 15) / 16,
-                height: (PipelineRenderer.frameHeight + 15) / 16, depth: 1)
-            expand.dispatchThreadgroups(expandGrid,
-                                        threadsPerThreadgroup: group)
-            expand.endEncoding()
+            encodeExpand(commandBuffer)
+        }
+    }
+
+    /// No-deinterlace mode: field rows doubled into expandedBuffer.
+    private func encodeExpand(_ commandBuffer: MTLCommandBuffer) {
+        guard let expand = commandBuffer.makeComputeCommandEncoder()
+        else { return }
+        var params = PipelineParams(
+            width: UInt32(PipelineRenderer.width),
+            fieldHeight: UInt32(PipelineRenderer.fieldHeight),
+            frameIndex: 0, parity: 0)
+        expand.setComputePipelineState(expandPipeline)
+        expand.setBuffer(fieldBuffer, offset: 0, index: 0)
+        expand.setBuffer(expandedBuffer, offset: 0, index: 1)
+        expand.setBytes(&params,
+                        length: MemoryLayout<PipelineParams>.stride,
+                        index: 2)
+        let group = MTLSize(width: 16, height: 16, depth: 1)
+        let expandGrid = MTLSize(
+            width: (PipelineRenderer.width + 15) / 16,
+            height: (PipelineRenderer.frameHeight + 15) / 16, depth: 1)
+        expand.dispatchThreadgroups(expandGrid,
+                                    threadsPerThreadgroup: group)
+        expand.endEncoding()
+    }
+
+    /// TS source: extract one field from the staged decoded luma
+    /// frame, scaling to 1920x540 in field space (1440x1080 and SD
+    /// sources included; fields are never mixed vertically).
+    private func encodeExtract(_ commandBuffer: MTLCommandBuffer,
+                               staging: MTLBuffer,
+                               frame: TSDecodedFrame, parity: Int) {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder()
+        else { return }
+        var params = ExtractParams(
+            srcWidth: UInt32(frame.width),
+            srcHeight: UInt32(frame.height),
+            parity: UInt32(parity),
+            dstWidth: UInt32(PipelineRenderer.width),
+            dstFieldHeight: UInt32(PipelineRenderer.fieldHeight))
+        encoder.setComputePipelineState(extractPipeline)
+        encoder.setBuffer(staging, offset: 0, index: 0)
+        encoder.setBuffer(fieldBuffer, offset: 0, index: 1)
+        encoder.setBytes(&params,
+                         length: MemoryLayout<ExtractParams>.stride,
+                         index: 2)
+        let group = MTLSize(width: 16, height: 16, depth: 1)
+        let grid = MTLSize(
+            width: (PipelineRenderer.width + 15) / 16,
+            height: (PipelineRenderer.fieldHeight + 15) / 16, depth: 1)
+        encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: group)
+        encoder.endEncoding()
+        if mode == .none {
+            encodeExpand(commandBuffer)
         }
     }
 
@@ -481,39 +787,106 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 fieldIndex += 1
                 let index = fieldIndex
                 let slot = index % 3
-                // Generation (separate command buffer, reported apart).
-                if let genCB = queue.makeCommandBuffer() {
-                    encodeGen(genCB, index: index)
-                    genCB.addCompletedHandler { [weak self] cb in
-                        guard let self = self else { return }
-                        self.statsLock.lock()
-                        self.record(&self.genTimes,
-                                    cb.gpuEndTime - cb.gpuStartTime)
-                        self.statsLock.unlock()
+                // Field supply (separate command buffer, reported
+                // apart): GPU-generated synthetic field, or field
+                // extraction from a decoded TS frame. A nil TS field
+                // means decode underrun: keep the previous display
+                // frame and skip processing this vsync.
+                var supplyReady = true
+                if source == .synthetic {
+                    if let genCB = queue.makeCommandBuffer() {
+                        encodeGen(genCB, index: index)
+                        genCB.addCompletedHandler { [weak self] cb in
+                            guard let self = self else { return }
+                            self.statsLock.lock()
+                            self.record(&self.genTimes,
+                                        cb.gpuEndTime - cb.gpuStartTime)
+                            self.statsLock.unlock()
+                        }
+                        genCB.commit()
                     }
-                    genCB.commit()
+                } else if let field = nextTSField() {
+                    let stagingIndex = index % stagingBuffers.count
+                    if stagingBuffers[stagingIndex].length
+                        < field.frame.luma.count {
+                        if let bigger = device.makeBuffer(
+                            length: field.frame.luma.count,
+                            options: .storageModeShared) {
+                            stagingBuffers[stagingIndex] = bigger
+                        }
+                    }
+                    let staging = stagingBuffers[stagingIndex]
+                    field.frame.luma.withUnsafeBufferPointer { src in
+                        if let base = src.baseAddress {
+                            memcpy(staging.contents(), base,
+                                   field.frame.luma.count)
+                        }
+                    }
+                    if let extractCB = queue.makeCommandBuffer() {
+                        encodeExtract(extractCB, staging: staging,
+                                      frame: field.frame,
+                                      parity: field.parity)
+                        extractCB.addCompletedHandler { [weak self] cb in
+                            guard let self = self else { return }
+                            self.statsLock.lock()
+                            self.record(&self.genTimes,
+                                        cb.gpuEndTime - cb.gpuStartTime)
+                            self.statsLock.unlock()
+                        }
+                        extractCB.commit()
+                    }
+                } else {
+                    supplyReady = false
+                    if drawCalls % 30 == 0 {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.updateStatsText()
+                        }
+                    }
                 }
-                if mode == .none {
+                if !supplyReady {
+                    // Underrun: render the previous frame as-is.
+                } else if mode == .none {
                     displayBuffer = expandedBuffer
                     displayHeight = PipelineRenderer.frameHeight
                 } else if let nnediCB = queue.makeCommandBuffer() {
                     var params = engine.makeParams(
                         width: PipelineRenderer.width,
                         fieldHeight: PipelineRenderer.fieldHeight)
+                    let compactSet = compactSets[index % compactSets.count]
+                    let snapshot = passSnapshots[index % passSnapshots.count]
                     engine.encodeCompact(
                         commandBuffer: nnediCB,
                         fieldBuffer: fieldBuffer,
                         outputBuffer: bobbedBuffer,
-                        compact: compactBuffers,
+                        compact: compactSet,
                         params: &params,
                         width: PipelineRenderer.width,
                         fieldHeight: PipelineRenderer.fieldHeight)
+                    // Snapshot the compaction counter for the
+                    // prescreener pass-rate readout.
+                    if let blit = nnediCB.makeBlitCommandEncoder() {
+                        blit.copy(from: compactSet.counter,
+                                  sourceOffset: 0,
+                                  to: snapshot, destinationOffset: 0,
+                                  size: MemoryLayout<UInt32>.stride)
+                        blit.endEncoding()
+                    }
                     encodeConvert(nnediCB, slot: slot)
                     nnediCB.addCompletedHandler { [weak self] cb in
                         guard let self = self else { return }
+                        let count = snapshot.contents()
+                            .bindMemory(to: UInt32.self, capacity: 1)[0]
+                        let missing = Double(PipelineRenderer.width
+                            * PipelineRenderer.fieldHeight)
                         self.statsLock.lock()
                         self.record(&self.nnediTimes,
                                     cb.gpuEndTime - cb.gpuStartTime)
+                        // record() stores seconds*1000; pass the
+                        // percentage pre-divided so it is stored
+                        // as a plain percent value.
+                        self.record(&self.passRates,
+                                    Double(count) / missing * 100.0
+                                        / 1000.0)
                         self.statsLock.unlock()
                     }
                     nnediCB.commit()
@@ -636,6 +1009,7 @@ struct PipelineMetalView: UIViewRepresentable {
 struct PipelineView: View {
     @StateObject private var renderer: PipelineRenderer
     @Environment(\.dismiss) private var dismiss
+    @State private var showingFilePicker = false
 
     init(engine: NNEDIMetalEngine) {
         // The engine has already created its Metal device, queue and
@@ -648,7 +1022,7 @@ struct PipelineView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("連続再生パイプライン v0.5.1")
+                Text("連続再生パイプライン v0.6.0")
                     .font(.headline)
                 Spacer()
                 Button("閉じる") {
@@ -660,6 +1034,25 @@ struct PipelineView: View {
                               running: renderer.running)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .background(Color.black)
+            Picker("素材", selection: Binding(
+                get: { renderer.source },
+                set: { renderer.setSource($0) })) {
+                ForEach(PipelineSource.allCases) { source in
+                    Text(source.rawValue).tag(source)
+                }
+            }
+            .pickerStyle(.segmented)
+            if renderer.source == .file {
+                HStack(spacing: 12) {
+                    Button("TSファイルを選ぶ") {
+                        showingFilePicker = true
+                    }
+                    Text(renderer.fileName)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
             Picker("モード", selection: $renderer.mode) {
                 ForEach(PipelineMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -677,12 +1070,14 @@ struct PipelineView: View {
             Text(renderer.statsText)
                 .font(.system(.footnote, design: .monospaced))
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text("合成インターレース素材（1920x1080相当、トップファースト、"
-                + "輝度のみ）をGPU生成し、フィールド→nnediボブ解除→"
-                + "動き推定＋動き補償平均（1フレーム遅延）→表示を通しで"
-                + "60fpsペーシング再生します。生成コストは別計上。"
-                + "数分回してfps・GPU時間・ドロップ・thermalStateの推移を"
-                + "見てください。")
+            Text("素材はGPU生成の合成シーン、内蔵合成TS"
+                + "（MPEG-2 / H.264、1920x1080i）、または実TSファイル。"
+                + "TSはMPVKit同梱FFmpeg（libavcodec）でソフトウェア"
+                + "デコードし、輝度フィールド→nnediボブ解除→動き推定＋"
+                + "動き補償平均（1フレーム遅延）→表示を通しで60fps"
+                + "ペーシング再生します（輝度のみ、音声・色差なし、"
+                + "EOFでループ）。実ファイルではprescreener通過率と"
+                + "デコードCPU時間が実測できます。")
                 .font(.footnote)
                 .foregroundColor(.secondary)
             Spacer()
@@ -690,6 +1085,14 @@ struct PipelineView: View {
         .padding()
         .onDisappear {
             renderer.setRunning(false)
+        }
+        .fileImporter(isPresented: $showingFilePicker,
+                      allowedContentTypes: [UTType.data],
+                      allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result,
+               let url = urls.first {
+                renderer.setFileURL(url)
+            }
         }
     }
 }

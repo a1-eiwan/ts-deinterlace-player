@@ -896,3 +896,48 @@ fragment float4 pipelineFragment(PipelineVertexOut in [[stage_in]],
     float v = clamp(frame[y * p.width + x] / 255.0f, 0.0f, 1.0f);
     return float4(v, v, v, 1.0f);
 }
+
+// v0.6.0 real TS decode path: extract one field from a decoded
+// uint8 luma frame and scale it to the pipeline's 1920x540 float
+// field. Bilinear in field space, so 1440x1080 / SD sources are
+// scaled without mixing the two fields vertically.
+struct PipelineExtractParams {
+    uint srcWidth;
+    uint srcHeight;   // full frame height; field height = srcHeight/2
+    uint parity;      // 0 = top field rows, 1 = bottom field rows
+    uint dstWidth;    // 1920
+    uint dstFieldHeight; // 540
+};
+
+static inline float pipelineSampleField(device const uchar *src,
+                                        constant PipelineExtractParams &p,
+                                        float fx, float fy) {
+    int srcFieldH = int(p.srcHeight / 2);
+    int x0 = clamp(int(floor(fx)), 0, int(p.srcWidth) - 1);
+    int x1 = min(x0 + 1, int(p.srcWidth) - 1);
+    int y0 = clamp(int(floor(fy)), 0, srcFieldH - 1);
+    int y1 = min(y0 + 1, srcFieldH - 1);
+    float tx = clamp(fx - float(x0), 0.0f, 1.0f);
+    float ty = clamp(fy - float(y0), 0.0f, 1.0f);
+    uint row0 = uint(2 * y0 + int(p.parity)) * p.srcWidth;
+    uint row1 = uint(2 * y1 + int(p.parity)) * p.srcWidth;
+    float v00 = float(src[row0 + uint(x0)]);
+    float v10 = float(src[row0 + uint(x1)]);
+    float v01 = float(src[row1 + uint(x0)]);
+    float v11 = float(src[row1 + uint(x1)]);
+    return mix(mix(v00, v10, tx), mix(v01, v11, tx), ty);
+}
+
+kernel void pipelineExtractField(device const uchar *src [[buffer(0)]],
+                                 device float *field [[buffer(1)]],
+                                 constant PipelineExtractParams &p
+                                     [[buffer(2)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dstWidth || gid.y >= p.dstFieldHeight) return;
+    float fx = (float(gid.x) + 0.5f) * float(p.srcWidth)
+        / float(p.dstWidth) - 0.5f;
+    float fy = (float(gid.y) + 0.5f) * float(p.srcHeight / 2)
+        / float(p.dstFieldHeight) - 0.5f;
+    field[gid.y * p.dstWidth + gid.x] =
+        pipelineSampleField(src, p, fx, fy);
+}

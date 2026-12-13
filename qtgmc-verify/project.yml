@@ -5,12 +5,30 @@ options:
     iOS: "17.0"
   createIntermediateGroups: true
 
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    # Same pin as the main player (2026-12-12 main HEAD). The
+    # MPVKit-GPL product transitively provides the Libavformat /
+    # Libavcodec / Libavutil modules used for TS software decoding
+    # (v0.6.0), the same way the player imports Libmpv.
+    revision: d9194243bdc68b87d8989376ab52aee7da6c8e0b
+
 targets:
   QTGMCVerify:
     type: application
     platform: iOS
     sources:
       - App
+      # Bundled synthetic TS clips (MPEG-2 / H.264 MBAFF 1080i,
+      # generated with ffmpeg lavfi testsrc2 + tinterlace; see
+      # design.md section 23) for checking the decode path with
+      # no file. Not the nnedi weights, which stay unbundled.
+      - path: Resources
+        buildPhase: resources
+    dependencies:
+      - package: MPVKit
+        product: MPVKit-GPL
     info:
       path: App/Info.plist
       properties:
@@ -28,8 +46,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.qtgmcverify
-        MARKETING_VERSION: "0.5.1"
-        CURRENT_PROJECT_VERSION: "7"
+        MARKETING_VERSION: "0.6.0"
+        CURRENT_PROJECT_VERSION: "8"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1,2"
