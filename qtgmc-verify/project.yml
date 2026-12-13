@@ -20,9 +20,10 @@ targets:
     platform: iOS
     sources:
       - App
-      # Bundled synthetic TS clips (MPEG-2 / H.264 MBAFF 1080i,
-      # generated with ffmpeg lavfi testsrc2 + tinterlace; see
-      # design.md section 23) for checking the decode path with
+      # Bundled synthetic TS clips (MPEG-2 / H.264 MBAFF 1080i
+      # plus AAC 48 kHz beep track since v0.8.0, generated with
+      # ffmpeg lavfi testsrc2 + tinterlace; see design.md
+      # sections 23 and 28) for checking the decode path with
       # no file. Not the nnedi weights, which stay unbundled.
       - path: Resources
         buildPhase: resources
@@ -46,8 +47,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.qtgmcverify
-        MARKETING_VERSION: "0.7.0"
-        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "0.8.0"
+        CURRENT_PROJECT_VERSION: "11"
         SWIFT_VERSION: "5.9"
         SWIFT_STRICT_CONCURRENCY: minimal
         TARGETED_DEVICE_FAMILY: "1,2"

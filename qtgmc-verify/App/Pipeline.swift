@@ -5,7 +5,8 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Continuous playback pipeline prototype (v0.5.0, color v0.7.0).
+/// Continuous playback pipeline prototype (v0.5.0, color v0.7.0,
+/// audio + A/V sync v0.8.0).
 ///
 /// Synthetic interlaced source generated on the GPU (one 1920x540
 /// field per frame, top-field first), then per mode:
@@ -155,6 +156,19 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private var underrunCount = 0
     private var loopCount = 0
     private var sourceInfoText = ""
+    // v0.8.0 audio / A/V sync state. Audio chunks are scheduled
+    // by pts against an anchor set at the first displayed field;
+    // draw() paces field consumption against the audio clock
+    // (repeat a field when video is ahead -- the display runs at
+    // 60 Hz while content is 59.94 fields/s -- and drop fields
+    // when video falls far behind after an underrun).
+    private let audioPlayer = PipelineAudioPlayer()
+    private var audioSummaryText: String?
+    private var audioGeneration = -1
+    private var videoFps = 29.97
+    private var syncRepeatCount = 0
+    private var syncDropCount = 0
+    private var lastDisplayedPts: Double?
 
     // TS producer state. A background queue decodes ahead into a
     // bounded frame queue; draw() consumes one field per vsync
@@ -168,6 +182,7 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
     private var fileAccessHeld = false
     private var currentFrame: TSDecodedFrame?
     private var nextParity: Int? // parity of the pending second field
+    private var nextFieldPts: Double? // pts of the pending second field
     private var topFieldFirst = true
 
     struct PipelineParams {
@@ -344,6 +359,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         droppedCount = 0
         underrunCount = 0
         loopCount = 0
+        syncRepeatCount = 0
+        syncDropCount = 0
         recentDrawTimes = []
         drawCount = 0
         waitFailCount = 0
@@ -361,6 +378,9 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
             statsText = "再生開始…（draw待ち）"
             if source != .synthetic {
                 startProducer()
+            } else {
+                audioPlayer.reset(generation: -1)
+                audioSummaryText = nil
             }
         }
         running = newValue
@@ -380,6 +400,11 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         ringCount = 0
         currentFrame = nil
         nextParity = nil
+        nextFieldPts = nil
+        lastDisplayedPts = nil
+        if newSource == .synthetic {
+            audioSummaryText = nil
+        }
         frameCondition.lock()
         frameQueue = []
         frameCondition.broadcast()
@@ -443,6 +468,11 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         frameCondition.unlock()
         currentFrame = nil
         nextParity = nil
+        nextFieldPts = nil
+        lastDisplayedPts = nil
+        audioGeneration = generation
+        audioSummaryText = nil
+        audioPlayer.reset(generation: generation)
         setSourceInfo("素材: デコード開始…")
         producerQueue.async { [weak self] in
             self?.producerLoop(path: path, generation: generation)
@@ -455,6 +485,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         frameQueue = []
         frameCondition.broadcast()
         frameCondition.unlock()
+        audioGeneration = -1
+        audioPlayer.reset(generation: -1)
     }
 
     private func producerIsCurrent(_ generation: Int) -> Bool {
@@ -466,7 +498,17 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
 
     /// Decode-ahead loop. Loops the file at EOF (reopen) so a short
     /// bundled clip or a short recording can run for minutes.
+    /// Audio chunks decoded along the way go straight to the
+    /// audio player (v0.8.0). Video frame pts and audio chunk pts
+    /// are normalized onto one monotonic timeline: each loop
+    /// epoch adds an offset so the reopened stream continues
+    /// where the previous epoch ended, keeping the A/V anchor
+    /// valid across loops.
     private func producerLoop(path: String, generation: Int) {
+        var epochBase = 0.0
+        var epochEnd = 0.0 // max normalized end pts seen so far
+        var firstEpoch = true
+        var synthFramePts = 0.0 // fallback timeline when pts missing
         while producerIsCurrent(generation) {
             let decoder = TSDecoder(path: path)
             do {
@@ -475,12 +517,41 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 setSourceInfo("素材: デコード開始失敗 \(error)")
                 return
             }
+            var frameDuration = 1.0 / 29.97
             if let info = decoder.info {
+                if info.fps > 0 {
+                    frameDuration = 1.0 / info.fps
+                }
+                if firstEpoch {
+                    epochBase = 0
+                    epochEnd = info.startSeconds
+                } else {
+                    // Continue the timeline at the previous
+                    // epoch's end.
+                    epochBase = epochEnd - info.startSeconds
+                }
                 DispatchQueue.main.async { [weak self] in
                     self?.topFieldFirst = info.topFieldFirst
                     self?.colorMode = UInt32(info.colorMode)
+                    if info.fps > 0 {
+                        self?.videoFps = info.fps
+                    }
+                    self?.audioSummaryText = info.audio?.summary
                 }
-                setSourceInfo("素材: \(info.summary)（SWデコード）")
+                setSourceInfo(info.summary)
+            }
+            firstEpoch = false
+            let base = epochBase
+            decoder.onAudioChunk = { [weak self] chunk in
+                guard let self = self else { return }
+                var normalized = chunk
+                if normalized.pts.isFinite {
+                    normalized.pts += base
+                    epochEnd = max(epochEnd,
+                                   normalized.pts + chunk.duration)
+                }
+                self.audioPlayer.enqueue(normalized,
+                                         generation: generation)
             }
             var reachedEOF = false
             while producerIsCurrent(generation) {
@@ -507,10 +578,22 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                 statsLock.lock()
                 record(&decodeTimes, decoded.decodeMs / 1000.0)
                 statsLock.unlock()
+                var frame = decoded.frame
+                if frame.pts.isFinite {
+                    frame.pts += base
+                    synthFramePts = frame.pts + frameDuration
+                } else {
+                    // No pts in the stream: synthesize a timeline
+                    // from the frame rate so sync still works.
+                    frame.pts = synthFramePts
+                    synthFramePts += frameDuration
+                }
+                epochEnd = max(epochEnd, frame.pts + frameDuration)
                 frameCondition.lock()
-                frameQueue.append(decoded.frame)
+                frameQueue.append(frame)
                 frameCondition.unlock()
             }
+            decoder.onAudioChunk = nil
             decoder.close()
             if reachedEOF && producerIsCurrent(generation) {
                 statsLock.lock()
@@ -520,14 +603,33 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         }
     }
 
+    private var fieldDuration: Double {
+        videoFps > 0 ? 1.0 / (2.0 * videoFps) : 1.0 / 59.94
+    }
+
+    /// Pts of the next field that nextTSField() would return,
+    /// without consuming it (nil when nothing is queued).
+    private func peekNextFieldPts() -> Double? {
+        if nextParity != nil {
+            return nextFieldPts
+        }
+        frameCondition.lock()
+        let pts = frameQueue.first?.pts
+        frameCondition.unlock()
+        return pts
+    }
+
     /// Next field to display: second field of the current frame if
     /// pending, otherwise the first field of the next queued frame.
     /// Returns nil (and counts an underrun) when decode cannot
     /// keep up; the caller keeps showing the previous frame.
-    private func nextTSField() -> (frame: TSDecodedFrame, parity: Int)? {
+    private func nextTSField()
+        -> (frame: TSDecodedFrame, parity: Int, pts: Double)? {
         if let frame = currentFrame, let parity = nextParity {
             nextParity = nil
-            return (frame, parity)
+            let pts = nextFieldPts ?? frame.pts
+            nextFieldPts = nil
+            return (frame, parity, pts)
         }
         frameCondition.lock()
         let queued = frameQueue.isEmpty ? nil : frameQueue.removeFirst()
@@ -543,7 +645,44 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         currentFrame = frame
         let firstParity = topFieldFirst ? 0 : 1
         nextParity = 1 - firstParity
-        return (frame, firstParity)
+        nextFieldPts = frame.pts + fieldDuration
+        return (frame, firstParity, frame.pts)
+    }
+
+    /// A/V pacing decision for this vsync (v0.8.0). Returns true
+    /// when the next field's pts is still in the future relative
+    /// to the audio clock, so the previous frame should repeat.
+    /// When video has fallen far behind (decode underrun), stale
+    /// fields are dropped here to catch up. No-op without audio
+    /// or before the anchor is set.
+    private func audioPacingRepeat(now: Double) -> Bool {
+        guard audioSummaryText != nil,
+              let audioPts = audioPlayer.audioClockPts(now: now)
+        else { return false }
+        // Catch up after an underrun: discard fields that are
+        // more than 150 ms behind the audio clock.
+        var discarded = 0
+        while let nextPts = peekNextFieldPts(),
+              nextPts < audioPts - 0.15, discarded < 240 {
+            _ = nextTSField()
+            discarded += 1
+        }
+        if discarded > 0 {
+            statsLock.lock()
+            syncDropCount += discarded
+            droppedCount += discarded
+            statsLock.unlock()
+        }
+        guard let nextPts = peekNextFieldPts() else {
+            return false
+        }
+        if nextPts > audioPts + fieldDuration * 0.5 {
+            statsLock.lock()
+            syncRepeatCount += 1
+            statsLock.unlock()
+            return true
+        }
+        return false
     }
 
     private func record(_ times: inout [Double], _ seconds: Double) {
@@ -581,6 +720,8 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         let start = startTime
         let drawCalls = drawCount
         let waitFails = waitFailCount
+        let syncRepeats = syncRepeatCount
+        let syncDrops = syncDropCount
         statsLock.unlock()
         func avgMax(_ values: [Double]) -> (Double, Double) {
             guard !values.isEmpty else { return (0, 0) }
@@ -605,38 +746,60 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
         }
         let elapsed = start > 0 ? CACurrentMediaTime() - start : 0
         let budget = 16.68
-        var text = ""
+        // Compact stats (v0.8.0): every value on one screen so a
+        // single screenshot shows chroma GPU time, total/budget,
+        // pass rate, decode CPU, audio sync and thermal state.
+        // GPU figures are average/max ms over the last 120 frames.
+        var lines: [String] = []
         if source != .synthetic && !info.isEmpty {
-            text += info + "\n"
+            lines.append("素材 " + info)
         }
-        text += String(
-            format: "モード: %@ / 素材: %@\n経過 %.0f 秒 / 表示 %d フレーム"
-                + " / ドロップ %d\n表示fps（直近）: %.2f\n"
-                + "GPU 生成/抽出 平均 %.2f ms / 最大 %.2f ms（別計上）\n"
-                + "GPU nnedi+変換 平均 %.2f ms / 最大 %.2f ms\n"
-                + "GPU 動き補償 平均 %.2f ms / 最大 %.2f ms\n"
-                + "GPU 色差 平均 %.2f ms / 最大 %.2f ms"
-                + "（cubicボブ+変換+ワープ）\n"
-                + "GPU 合計（nnedi+動き+色差）平均 %.2f ms"
-                + "（予算の %.1f%%）\n"
-                + "prescreener通過率（直近平均）: %.1f%% / 最大 %.1f%%\n",
-            mode.rawValue, source.rawValue, elapsed, frames, dropped, fps,
-            genAvg, genMax, nnediAvg, nnediMax,
-            motionAvg, motionMax, chromaTotalAvg, chromaTotalMax,
-            totalAvg,
-            totalAvg / budget * 100.0, passAvg, passMax)
         if source != .synthetic {
-            text += String(
-                format: "デコードCPU 平均 %.2f ms/フレーム / 最大 %.2f ms"
-                    + "（29.97fps素材は2フィールド分）\n"
-                    + "供給不足 %d 回 / ループ %d 回\n",
-                decodeAvg, decodeMax, underruns, loops)
+            if let audioSummary = audioSummaryText {
+                var audioLine = "音声 " + audioSummary
+                if let displayed = lastDisplayedPts,
+                   let audioPts = audioPlayer.audioClockPts(
+                       now: CACurrentMediaTime()) {
+                    let offsetMs = (displayed - audioPts) * 1000.0
+                    audioLine += String(
+                        format: " 同期ずれ %+.0fms", offsetMs)
+                } else {
+                    audioLine += " 同期ずれ --"
+                }
+                audioLine += String(
+                    format: " リピート%d 同期ドロップ%d",
+                    syncRepeats, syncDrops)
+                if let audioError = audioPlayer.errorText {
+                    audioLine += " " + audioError
+                }
+                lines.append(audioLine)
+            } else {
+                lines.append("音声 なし")
+            }
         }
-        text += String(
-            format: "thermalState: %@\n"
-                + "診断: draw %d 回 / inFlight待ち失敗 %d 回",
-            thermalString(), drawCalls, waitFails)
-        statsText = text
+        lines.append(String(
+            format: "%@/%@ 経過%.0fs 表示%d ドロップ%d fps%.2f",
+            mode.rawValue, source.rawValue, elapsed, frames,
+            dropped, fps))
+        lines.append(String(
+            format: "GPU 生成/抽出 %.2f/%.2f nnedi %.2f/%.2f",
+            genAvg, genMax, nnediAvg, nnediMax))
+        lines.append(String(
+            format: "GPU 動き %.2f/%.2f 色差 %.2f/%.2f (平均/最大ms)",
+            motionAvg, motionMax, chromaTotalAvg, chromaTotalMax))
+        lines.append(String(
+            format: "GPU合計 %.2fms 予算%.1f%% 通過率 %.1f%%/最大%.1f%%",
+            totalAvg, totalAvg / budget * 100.0, passAvg, passMax))
+        if source != .synthetic {
+            lines.append(String(
+                format: "デコードCPU %.2f/%.2fms/フレーム"
+                    + " 供給不足%d ループ%d",
+                decodeAvg, decodeMax, underruns, loops))
+        }
+        lines.append(String(
+            format: "thermal %@ 診断 draw%d inFlight失敗%d",
+            thermalString(), drawCalls, waitFails))
+        statsText = lines.joined(separator: "\n")
     }
 
     private func encodeGen(_ commandBuffer: MTLCommandBuffer,
@@ -1072,7 +1235,30 @@ final class PipelineRenderer: NSObject, MTKViewDelegate, ObservableObject {
                         }
                         genCB.commit()
                     }
+                } else if audioPacingRepeat(now: now) {
+                    // Video is ahead of the audio clock (60 Hz
+                    // display vs 59.94 fields/s content): repeat
+                    // the previous display frame this vsync.
+                    supplyReady = false
+                    if drawCalls % 30 == 0 {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.updateStatsText()
+                        }
+                    }
                 } else if let field = nextTSField() {
+                    // A/V anchor + displayed pts (v0.8.0). The
+                    // motion-compensated output lags one field
+                    // behind the consumed field.
+                    let displayedPts = field.pts
+                        - (mode == .nnediMC ? fieldDuration : 0)
+                    lastDisplayedPts = displayedPts
+                    if !audioPlayer.hasAnchor {
+                        audioPlayer.setAnchor(
+                            pts: displayedPts,
+                            hostTime: now + 1.0 / 60.0
+                                - audioPlayer.outputLatency,
+                            generation: audioGeneration)
+                    }
                     let stagingIndex = index % stagingBuffers.count
                     if stagingBuffers[stagingIndex].length
                         < field.frame.luma.count {
@@ -1367,7 +1553,7 @@ struct PipelineView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("連続再生パイプライン v0.7.0")
+                Text("連続再生パイプライン v0.8.0")
                     .font(.headline)
                 Spacer()
                 Button("閉じる") {
@@ -1415,18 +1601,10 @@ struct PipelineView: View {
             Text(renderer.statsText)
                 .font(.system(.footnote, design: .monospaced))
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text("素材はGPU生成の合成シーン、内蔵合成TS"
-                + "（MPEG-2 / H.264、1920x1080i）、または実TSファイル。"
-                + "TSはMPVKit同梱FFmpeg（libavcodec）でソフトウェア"
-                + "デコードし、輝度フィールド→nnediボブ解除→動き推定＋"
-                + "動き補償平均（1フレーム遅延）→カラー表示を通しで"
-                + "60fpsペーシング再生します（音声なし、EOFでループ）。"
-                + "色差は960x540、cubicボブ＋輝度ベクトル半分での"
-                + "ワープ平均、BT.709 limited基本"
-                + "（メタデータでBT.601/full切替）。色差位相は"
-                + "輝度と同じ素朴な行パリティ扱いです。"
-                + "実ファイルではprescreener通過率と"
-                + "デコードCPU時間が実測できます。")
+            Text("TSはlibavcodecでSWデコードし、nnediボブ→動き補償"
+                + "（1フレーム遅延）→カラー表示。音声はAAC等を"
+                + "pts同期で再生（内蔵TSは1秒周期のビープ）。"
+                + "EOFでループ。色差・垂直位相は素朴ボブの割り切り。")
                 .font(.footnote)
                 .foregroundColor(.secondary)
             Spacer()
