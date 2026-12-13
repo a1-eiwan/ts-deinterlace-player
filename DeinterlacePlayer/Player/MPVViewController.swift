@@ -130,7 +130,12 @@ final class MPVViewController: UIViewController {
     /// vid を no→auto と切り替えて映像出力を作り直し、
     /// mpv に新しい drawableSize を読み直させる。
     /// バックグラウンド復帰時の黒画面対策と同じ経路。
-    /// 再生位置・一時停止・vf・アスペクト比等のプロパティは保持される。
+    /// vf・アスペクト比等のプロパティは保持されるが、再生位置は保持されない:
+    /// vid 切替で映像トラックが再選択されると、バッファ済みの映像パケットが
+    /// 破棄され、先読み分（数秒）先の位置から映像が再開してしまう一方、
+    /// 音声はそのまま再生され続けるため A/V がずれる（v0.3.2 実機報告）。
+    /// そのため切替前に time-pos を保存し、切替後に exact シークで戻す。
+    /// 音声側の戻りは再構築にかかった時間分（1秒未満）だけ。
     private func reconfigureVideoOutput() {
         reconfigWorkItem = nil
         guard let mpv else { return }
@@ -144,8 +149,17 @@ final class MPVViewController: UIViewController {
         // 書き込み順序を保証するため直列キューで実行（メインスレッドを塞がない）
         reconfigQueue.async { [weak self] in
             guard let self, self.mpv != nil else { return }
+            // 切替前の再生位置を保存する。終端到達時は戻す必要がない
+            // （戻すと終端判定が再発火しかねない）ため対象外。
+            let savedPosition = self.getDouble("time-pos")
+            let atEOF = self.getFlag("eof-reached")
             self.checkError(mpv_set_property_string(mpv, "vid", "no"))
             self.checkError(mpv_set_property_string(mpv, "vid", "auto"))
+            if !atEOF, savedPosition.isFinite, savedPosition > 1 {
+                // exact シークで切替前の位置へ正確に戻し、音声と再同期させる。
+                // 一時停止状態は変えない（pause を触ると UI が反応してしまう）。
+                self.command("seek", args: [String(savedPosition), "absolute+exact"])
+            }
         }
     }
 
@@ -295,6 +309,13 @@ final class MPVViewController: UIViewController {
         var data = Int64()
         mpv_get_property(mpv, name, MPV_FORMAT_FLAG, &data)
         return data > 0
+    }
+
+    private func getDouble(_ name: String) -> Double {
+        guard let mpv else { return 0 }
+        var data = Double()
+        let status = mpv_get_property(mpv, name, MPV_FORMAT_DOUBLE, &data)
+        return status >= 0 ? data : 0
     }
 
     private func setFlag(_ name: String, _ flag: Bool) {

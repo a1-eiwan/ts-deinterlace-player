@@ -786,14 +786,19 @@ struct ContentView: View {
     // MARK: - File opening / プレイリスト
 
     /// プレイリストの index 番目を再生する（SMB選択・次へ/前へ・連続再生の共通経路）。
-    private func openPlaylist(_ items: [PlaylistItem], index: Int) {
+    /// startFromBeginning が true のとき（次へ/前へ・連続再生の遷移）は、
+    /// 保存済みの再生位置があっても 0 秒から開始する。
+    /// 明示選択・履歴からの再開は従来通り保存位置から。
+    private func openPlaylist(
+        _ items: [PlaylistItem], index: Int, startFromBeginning: Bool = false
+    ) {
         guard items.indices.contains(index) else { return }
         playlist = items
         playlistIndex = index
-        openItem(items[index])
+        openItem(items[index], startFromBeginning: startFromBeginning)
     }
 
-    private func openItem(_ item: PlaylistItem) {
+    private func openItem(_ item: PlaylistItem, startFromBeginning: Bool = false) {
         saveResume()
         scopedURL?.stopAccessingSecurityScopedResource()
         scopedURL = nil
@@ -810,7 +815,13 @@ struct ContentView: View {
             isRemote: !item.url.isFileURL,
             bookmark: item.url.isFileURL ? makeBookmark(item.url) : nil
         )
-        player.play(url: item.url, startAt: resumePosition(for: item.identity))
+        if startFromBeginning {
+            // 遷移先の古い保存位置は破棄して 0 秒から開始する
+            ResumeStore.clear(for: item.identity)
+        }
+        player.play(
+            url: item.url,
+            startAt: startFromBeginning ? nil : resumePosition(for: item.identity))
         applyVF()
         noteUserActivity()
     }
@@ -840,13 +851,13 @@ struct ContentView: View {
 
     private func playNext() {
         guard hasNext else { return }
-        openPlaylist(playlist, index: playlistIndex + 1)
+        openPlaylist(playlist, index: playlistIndex + 1, startFromBeginning: true)
         showHUD("次のファイル")
     }
 
     private func playPrevious() {
         guard hasPrevious else { return }
-        openPlaylist(playlist, index: playlistIndex - 1)
+        openPlaylist(playlist, index: playlistIndex - 1, startFromBeginning: true)
         showHUD("前のファイル")
     }
 

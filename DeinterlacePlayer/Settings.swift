@@ -155,7 +155,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section {
-                    Text("バージョン 0.3.2")
+                    Text("バージョン 0.3.3")
                         .foregroundStyle(.secondary)
                 }
             }
