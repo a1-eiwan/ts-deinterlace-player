@@ -136,7 +136,7 @@ struct SettingsView: View {
                     Toggle("デバッグ表示（vf-fps等）", isOn: $settings.debugOverlayEnabled)
                 }
                 Section {
-                    Text("バージョン 0.2.0")
+                    Text("バージョン 0.2.1")
                         .foregroundStyle(.secondary)
                 }
             }

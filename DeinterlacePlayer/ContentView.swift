@@ -2,6 +2,21 @@ import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// コントロールバーから開く自前パネルの種類
+enum ControlPanel {
+    case deinterlace
+    case speed
+    case aspect
+
+    var title: String {
+        switch self {
+        case .deinterlace: return "解除方式"
+        case .speed: return "倍速"
+        case .aspect: return "アスペクト比"
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var player = PlayerState()
     @StateObject private var settings = AppSettings()
@@ -23,6 +38,16 @@ struct ContentView: View {
     @State private var method: DeinterlaceMethod = .bwdif
     @State private var fieldRate = true
     @State private var aspectMode: AspectMode = .fit
+    /// 自前パネル（解除方式/倍速/アスペクト比）の表示状態。nil = 閉。
+    /// SwiftUI Menu は実機（LiveContainer）で項目タップが無反応だったため
+    /// 通常 Button のオーバーレイパネルに置き換えた（v0.2.1）。
+    @State private var activePanel: ControlPanel?
+    /// シークバー操作中かどうか（自動非表示タイマー停止判定用）
+    @State private var isScrubbing = false
+    /// UI自動非表示の期限（nil = タイマー停止中）。
+    /// 操作のたびに期限だけ更新し、Task は1本を使い回す。
+    @State private var autoHideDeadline: Date?
+    @State private var autoHideTask: Task<Void, Never>?
     /// 画面中央のHUD表示（シーク/音量/倍速フィードバック）
     @State private var hudText: String?
     @State private var hudClearTask: Task<Void, Never>?
@@ -54,12 +79,20 @@ struct ContentView: View {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         controlsVisible.toggle()
                     }
+                    if controlsVisible {
+                        noteUserActivity()
+                    } else {
+                        suspendAutoHide()
+                    }
                 },
                 onDoubleTapSeek: { delta in
                     player.seekRelative(delta)
                     showHUD(delta < 0 ? "−10秒" : "+10秒")
+                    noteUserActivity()
                 },
                 onSeekPreview: { target in
+                    // スワイプ中も操作中として扱い、途中で消えないようにする
+                    noteUserActivity()
                     if let target {
                         showHUD(formatTime(target), sticky: true)
                     } else {
@@ -70,23 +103,16 @@ struct ContentView: View {
                 duration: { player.duration },
                 onSeekCommit: { target in
                     player.seek(to: target)
+                    noteUserActivity()
                 },
                 onVolumeChange: { volume in
                     player.setVolume(volume)
                     showHUD("音量 \(Int(volume))")
+                    noteUserActivity()
                 },
                 currentVolume: { player.volume }
             )
             .ignoresSafeArea()
-
-            if let hudText {
-                Text(hudText)
-                    .font(.title3.monospacedDigit())
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
-                    .allowsHitTesting(false)
-            }
 
             VStack(spacing: 0) {
                 Spacer()
@@ -100,6 +126,38 @@ struct ContentView: View {
             .opacity(controlsVisible && !isLocked ? 1 : 0)
             .allowsHitTesting(controlsVisible && !isLocked)
 
+            // 自前パネル: バックドロップは GestureOverlay より上で
+            // 外側タップを吸収し、パネルだけを閉じる
+            // （コントロール表示トグルは発火させない）。
+            if let activePanel {
+                Color.black.opacity(0.35)
+                    .ignoresSafeArea()
+                    .onTapGesture { closePanel() }
+                    .transition(.opacity)
+
+                VStack(spacing: 0) {
+                    Spacer()
+                    HStack(spacing: 0) {
+                        panelCard(activePanel)
+                        Spacer()
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 16)
+                // コントロールバーの上に重ねる（横向きはバーが薄い分小さく）
+                .padding(.bottom, isLandscapePhone ? 118 : 168)
+                .transition(.opacity)
+            }
+
+            if let hudText {
+                Text(hudText)
+                    .font(.title3.monospacedDigit())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                    .allowsHitTesting(false)
+            }
+
             if isLocked {
                 VStack {
                     Spacer()
@@ -108,6 +166,7 @@ struct ContentView: View {
                         Button {
                             isLocked = false
                             controlsVisible = true
+                            noteUserActivity()
                         } label: {
                             Image(systemName: "lock.fill")
                                 .font(.title3)
@@ -133,7 +192,37 @@ struct ContentView: View {
             saveResumeThrottled()
         }
         .onChange(of: player.isPaused) { _, paused in
-            if paused { saveResume() }
+            if paused {
+                saveResume()
+                // 一時停止中は自動非表示せず、コントロールを表示する
+                suspendAutoHide()
+                if !isLocked {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        controlsVisible = true
+                    }
+                }
+            } else {
+                noteUserActivity()
+            }
+        }
+        .onChange(of: activePanel) { _, panel in
+            if panel == nil {
+                noteUserActivity()
+            } else {
+                suspendAutoHide()
+            }
+        }
+        .onChange(of: showingPicker) { _, showing in
+            if showing { suspendAutoHide() } else { noteUserActivity() }
+        }
+        .onChange(of: showingSMB) { _, showing in
+            if showing { suspendAutoHide() } else { noteUserActivity() }
+        }
+        .onChange(of: showingSettings) { _, showing in
+            if showing { suspendAutoHide() } else { noteUserActivity() }
+        }
+        .onChange(of: isLocked) { _, locked in
+            if locked { suspendAutoHide() } else { noteUserActivity() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { saveResume() }
@@ -220,9 +309,15 @@ struct ContentView: View {
                     ),
                     in: 0...max(player.duration, 1),
                     onEditingChanged: { editing in
-                        if !editing, let value = scrubValue {
-                            player.seek(to: value)
-                            scrubValue = nil
+                        isScrubbing = editing
+                        if editing {
+                            suspendAutoHide()
+                        } else {
+                            if let value = scrubValue {
+                                player.seek(to: value)
+                                scrubValue = nil
+                            }
+                            noteUserActivity()
                         }
                     }
                 )
@@ -263,9 +358,26 @@ struct ContentView: View {
             }
 
             HStack(spacing: 14) {
-                deinterlaceMenu
-                speedMenu
-                aspectMenu
+                Button {
+                    togglePanel(.deinterlace)
+                } label: {
+                    Label(
+                        method == .none ? "解除なし" : "\(method.rawValue) \(fieldRate ? 60 : 30)",
+                        systemImage: "waveform.path"
+                    )
+                }
+
+                Button {
+                    togglePanel(.speed)
+                } label: {
+                    Label(String(format: "%.2g×", player.speed), systemImage: "gauge.with.dots.needle.33percent")
+                }
+
+                Button {
+                    togglePanel(.aspect)
+                } label: {
+                    Label(aspectMode.label, systemImage: "aspectratio")
+                }
 
                 Button {
                     isLocked = true
@@ -303,93 +415,201 @@ struct ContentView: View {
                     .lineLimit(1)
             }
         }
+        // コントロール内のタップで自動非表示タイマーをリセット。
+        // simultaneous なのでボタン動作は妨げない。
+        .simultaneousGesture(
+            TapGesture().onEnded { noteUserActivity() }
+        )
     }
 
-    private var deinterlaceMenu: some View {
-        Menu {
-            ForEach(DeinterlaceMethod.allCases) { m in
+    // MARK: - 自前パネル（Menu 代替）
+
+    private func togglePanel(_ panel: ControlPanel) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            activePanel = activePanel == panel ? nil : panel
+        }
+    }
+
+    private func closePanel() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            activePanel = nil
+        }
+    }
+
+    private func panelCard(_ panel: ControlPanel) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(panel.title)
+                    .font(.headline)
+                Spacer()
                 Button {
+                    closePanel()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel("閉じる")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    panelRows(panel)
+                }
+                .padding(.vertical, 4)
+            }
+            // 横向きで画面からはみ出さないよう高さを制限する
+            .frame(maxHeight: isLandscapePhone ? 230 : 420)
+        }
+        .frame(width: 280)
+        .background(
+            Color(white: 0.12).opacity(0.95),
+            in: RoundedRectangle(cornerRadius: 14)
+        )
+        .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+        // カード内の非ボタン部分のタップでバックドロップに抜けないように吸収
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .onTapGesture {}
+    }
+
+    @ViewBuilder
+    private func panelRows(_ panel: ControlPanel) -> some View {
+        switch panel {
+        case .deinterlace:
+            ForEach(DeinterlaceMethod.allCases) { m in
+                panelRow(
+                    label: m.label,
+                    selected: m == method,
+                    disabled: !m.isAvailable
+                ) {
+                    // 方式と60/30を続けて触れるよう、選択しても閉じない
                     method = m
                     applyVF()
                     showHUD("解除: \(m.label)")
-                } label: {
-                    if m == method {
-                        Label(m.label, systemImage: "checkmark")
-                    } else {
-                        Text(m.label)
-                    }
                 }
-                .disabled(!m.isAvailable)
             }
             Divider()
-            Button {
+                .padding(.vertical, 4)
+            panelRow(
+                label: "60fps（フィールド）",
+                selected: fieldRate,
+                disabled: method == .none
+            ) {
                 fieldRate = true
                 applyVF()
                 showHUD("60fps")
-            } label: {
-                if fieldRate {
-                    Label("60fps（フィールド）", systemImage: "checkmark")
-                } else {
-                    Text("60fps（フィールド）")
-                }
             }
-            .disabled(method == .none)
-            Button {
+            panelRow(
+                label: "30fps（フレーム）",
+                selected: !fieldRate,
+                disabled: method == .none
+            ) {
                 fieldRate = false
                 applyVF()
                 showHUD("30fps")
-            } label: {
-                if !fieldRate {
-                    Label("30fps（フレーム）", systemImage: "checkmark")
-                } else {
-                    Text("30fps（フレーム）")
-                }
             }
-            .disabled(method == .none)
-        } label: {
-            Label(
-                method == .none ? "解除なし" : "\(method.rawValue) \(fieldRate ? 60 : 30)",
-                systemImage: "waveform.path"
-            )
-        }
-    }
-
-    private var speedMenu: some View {
-        Menu {
+        case .speed:
             ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
-                Button {
+                panelRow(
+                    label: String(format: "%.2g×", speed),
+                    selected: abs(player.speed - speed) < 0.01
+                ) {
                     player.setSpeed(speed)
                     showHUD(String(format: "%.2g倍速", speed))
-                } label: {
-                    if abs(player.speed - speed) < 0.01 {
-                        Label(String(format: "%.2g×", speed), systemImage: "checkmark")
-                    } else {
-                        Text(String(format: "%.2g×", speed))
-                    }
+                    closePanel()
                 }
             }
-        } label: {
-            Label(String(format: "%.2g×", player.speed), systemImage: "gauge.with.dots.needle.33percent")
-        }
-    }
-
-    private var aspectMenu: some View {
-        Menu {
+        case .aspect:
             ForEach(AspectMode.allCases) { mode in
-                Button {
+                panelRow(
+                    label: mode.label,
+                    selected: mode == aspectMode
+                ) {
                     aspectMode = mode
                     player.setAspect(mode)
                     showHUD("表示: \(mode.label)")
-                } label: {
-                    if mode == aspectMode {
-                        Label(mode.label, systemImage: "checkmark")
-                    } else {
-                        Text(mode.label)
-                    }
+                    closePanel()
                 }
             }
-        } label: {
-            Label(aspectMode.label, systemImage: "aspectratio")
+        }
+    }
+
+    private func panelRow(
+        label: String,
+        selected: Bool,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(label)
+                Spacer()
+                Image(systemName: "checkmark")
+                    .opacity(selected ? 1 : 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(disabled ? .secondary : .primary)
+        .disabled(disabled)
+    }
+
+    // MARK: - UI自動非表示
+
+    /// 自動非表示してよい状態か。
+    /// 再生中・ファイル選択済み・表示中・未ロック・パネル/シート非表示・
+    /// シークバー非操作のときだけ true。
+    private var autoHideEligible: Bool {
+        controlsVisible
+            && !isLocked
+            && !player.isPaused
+            && currentFileName != nil
+            && activePanel == nil
+            && !showingPicker
+            && !showingSMB
+            && !showingSettings
+            && !isScrubbing
+    }
+
+    /// 操作があったことを記録し、自動非表示の期限を3秒後に延ばす。
+    /// 期限の更新だけなので、音量スワイプ等の連続イベントでも軽い。
+    /// 非表示中は autoHideEligible が false になり、表示はしない。
+    private func noteUserActivity() {
+        guard autoHideEligible else { return }
+        autoHideDeadline = Date().addingTimeInterval(3)
+        ensureAutoHideTask()
+    }
+
+    /// タイマーを止める。Task は次に起きたときに期限なしを見て終了する
+    /// （その前に再開すれば新しい期限でそのまま働く）。
+    private func suspendAutoHide() {
+        autoHideDeadline = nil
+    }
+
+    private func ensureAutoHideTask() {
+        guard autoHideTask == nil else { return }
+        autoHideTask = Task { @MainActor in
+            while !Task.isCancelled {
+                guard let deadline = autoHideDeadline else { break }
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining > 0 {
+                    try? await Task.sleep(for: .seconds(remaining))
+                    continue
+                }
+                autoHideDeadline = nil
+                if autoHideEligible {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        controlsVisible = false
+                    }
+                }
+                break
+            }
+            autoHideTask = nil
         }
     }
 
@@ -489,6 +709,7 @@ struct ContentView: View {
 
         player.play(url: url, startAt: resumePosition(for: url.path))
         applyVF()
+        noteUserActivity()
     }
 
     private func openRemote(url: URL, identity: String, name: String) {
@@ -499,6 +720,7 @@ struct ContentView: View {
         currentIdentity = identity
         player.play(url: url, startAt: resumePosition(for: identity))
         applyVF()
+        noteUserActivity()
     }
 
     private func openBookmark() {
