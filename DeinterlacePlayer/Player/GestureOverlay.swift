@@ -11,6 +11,8 @@ import UIKit
 /// - 上下スワイプ: 音量（ライブ反映）
 struct GestureOverlay: UIViewRepresentable {
     var isLocked: Bool
+    /// ロック中のタップ（ロック解除ボタンを一時表示するため）
+    var onLockedTap: () -> Void
     var onSingleTap: () -> Void
     var onDoubleTapSeek: (Double) -> Void
     /// スワイプ中: 目標位置（秒）と表示用文字列。nil でHUD消去
@@ -68,7 +70,12 @@ struct GestureOverlay: UIViewRepresentable {
         }
 
         @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
-            guard !parent.isLocked, let view else { return }
+            if parent.isLocked {
+                // ロック中は解除ボタンの一時表示だけ行う
+                parent.onLockedTap()
+                return
+            }
+            guard let view else { return }
             let location = recognizer.location(in: view)
             let now = Date()
             let width = view.bounds.width

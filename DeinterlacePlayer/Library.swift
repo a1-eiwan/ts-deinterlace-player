@@ -1,6 +1,21 @@
 import Foundation
 import SwiftUI
 
+/// 動画ファイル判定。プレイリスト（連続再生・次へ/前へ）の対象を
+/// 動画ファイルだけに絞るために使う。SMB・ローカル共通。
+enum VideoFile {
+    static let extensions: Set<String> = [
+        "ts", "m2ts", "mts", "tp", "trp",
+        "mp4", "m4v", "mkv", "avi", "mov", "wmv", "asf",
+        "flv", "f4v", "webm", "mpg", "mpeg", "m2v", "vob",
+        "3gp", "ogv", "rm", "rmvb", "divx",
+    ]
+
+    static func isVideoFile(name: String) -> Bool {
+        extensions.contains((name as NSString).pathExtension.lowercased())
+    }
+}
+
 /// プレイリストの1項目（同一フォルダ内のファイル列）。
 /// url は再生用（SMBは認証情報入り）、identity はレジューム/履歴キー
 /// （認証情報を含まない）。

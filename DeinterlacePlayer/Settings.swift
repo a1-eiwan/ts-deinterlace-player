@@ -93,6 +93,10 @@ final class AppSettings: ObservableObject {
     @Published var continuousPlayback: Bool {
         didSet { defaults.set(continuousPlayback, forKey: Keys.continuous) }
     }
+    /// SMB接続先HDDのスリープ抑制（定期的な軽いフォルダ参照）
+    @Published var smbKeepAliveEnabled: Bool {
+        didSet { defaults.set(smbKeepAliveEnabled, forKey: Keys.smbKeepAlive) }
+    }
 
     private let defaults = UserDefaults.standard
 
@@ -102,6 +106,7 @@ final class AppSettings: ObservableObject {
         static let resume = "settings.resumeEnabled"
         static let debug = "settings.debugOverlay"
         static let continuous = "settings.continuousPlayback"
+        static let smbKeepAlive = "settings.smbKeepAliveEnabled"
     }
 
     init() {
@@ -113,6 +118,7 @@ final class AppSettings: ObservableObject {
         resumeEnabled = defaults.object(forKey: Keys.resume) as? Bool ?? true
         debugOverlayEnabled = defaults.object(forKey: Keys.debug) as? Bool ?? true
         continuousPlayback = defaults.object(forKey: Keys.continuous) as? Bool ?? true
+        smbKeepAliveEnabled = defaults.object(forKey: Keys.smbKeepAlive) as? Bool ?? true
     }
 }
 
@@ -140,10 +146,16 @@ struct SettingsView: View {
                 Section("再生") {
                     Toggle("レジューム再生（続きから再生）", isOn: $settings.resumeEnabled)
                     Toggle("デバッグ表示（vf-fps等）", isOn: $settings.debugOverlayEnabled)
-                    Toggle("連続再生（次のファイルへ自動遷移）", isOn: $settings.continuousPlayback)
+                    Toggle("連続再生（次の動画ファイルへ自動遷移）", isOn: $settings.continuousPlayback)
+                }
+                Section("SMB") {
+                    Toggle("接続先HDDのスリープ抑制", isOn: $settings.smbKeepAliveEnabled)
+                    Text("SMBブラウズ中とSMB再生中（一時停止含む）に45秒ごとに軽いフォルダ参照を行い、接続先HDDがスリープに入るのを防ぎます。再生中はmpv自体が読み続けるため、主にブラウズ中・一時停止中が対象です。HDD側のスリープタイマーが45秒より短い場合や、サーバー側キャッシュで参照がディスクに届かない場合は効かないことがあります。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Section {
-                    Text("バージョン 0.3.0")
+                    Text("バージョン 0.3.1")
                         .foregroundStyle(.secondary)
                 }
             }

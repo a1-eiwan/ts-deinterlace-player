@@ -39,6 +39,10 @@ struct ContentView: View {
     @State private var controlsVisible = true
     /// 画面ロック（誤タップ防止。ロック中は解除ボタン以外無効）
     @State private var isLocked = false
+    /// ロック解除ボタンの一時表示（ロック中も3秒で自動非表示し、
+    /// タップで再表示する。縦横どちらでも同じ挙動）
+    @State private var lockButtonVisible = false
+    @State private var lockButtonHideTask: Task<Void, Never>?
     /// 現在の解除方式と 60/30（初期値は設定のデフォルト）
     @State private var method: DeinterlaceMethod = .bwdif
     @State private var fieldRate = true
@@ -88,6 +92,9 @@ struct ContentView: View {
             // ヒットテストを吸収するため、ボタン操作では発火しない。
             GestureOverlay(
                 isLocked: isLocked,
+                onLockedTap: {
+                    showLockButtonTemporarily()
+                },
                 onSingleTap: {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         controlsVisible.toggle()
@@ -150,7 +157,7 @@ struct ContentView: View {
                     .allowsHitTesting(false)
             }
 
-            if isLocked {
+            if isLocked && lockButtonVisible {
                 VStack {
                     Spacer()
                     HStack {
@@ -167,19 +174,25 @@ struct ContentView: View {
                         }
                         .padding(.trailing, 16)
                         .padding(.bottom, isLandscapePhone ? 8 : 16)
+                        .accessibilityLabel("ロック解除")
                     }
                 }
+                .transition(.opacity)
             }
         }
         .statusBarHidden(!controlsVisible || isLocked)
         .preferredColorScheme(.dark)
         .onAppear {
+            SMBKeepAlive.shared.setEnabled(settings.smbKeepAliveEnabled)
             if !didApplyDefaults {
                 didApplyDefaults = true
                 method = settings.defaultMethod
                 fieldRate = settings.defaultFieldRate
                 migrateBookmarkToHistory()
             }
+        }
+        .onChange(of: settings.smbKeepAliveEnabled) { _, enabled in
+            SMBKeepAlive.shared.setEnabled(enabled)
         }
         .onChange(of: player.timePos) { _, _ in
             saveResumeThrottled()
@@ -209,7 +222,16 @@ struct ContentView: View {
             if showing { suspendAutoHide() } else { noteUserActivity() }
         }
         .onChange(of: isLocked) { _, locked in
-            if locked { suspendAutoHide() } else { noteUserActivity() }
+            if locked {
+                suspendAutoHide()
+                // ロック直後は解除ボタンを出し、3秒で自動非表示にする
+                showLockButtonTemporarily()
+            } else {
+                lockButtonHideTask?.cancel()
+                lockButtonHideTask = nil
+                lockButtonVisible = false
+                noteUserActivity()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { saveResume() }
@@ -650,6 +672,24 @@ struct ContentView: View {
         autoHideDeadline = nil
     }
 
+    /// ロック解除ボタンを一時表示し、3秒後に自動非表示する
+    /// （通常UIの自動非表示と同じ間隔。ロック中のタップで再表示）。
+    private func showLockButtonTemporarily() {
+        guard isLocked else { return }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            lockButtonVisible = true
+        }
+        lockButtonHideTask?.cancel()
+        lockButtonHideTask = Task {
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled, isLocked {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    lockButtonVisible = false
+                }
+            }
+        }
+    }
+
     private func ensureAutoHideTask() {
         guard autoHideTask == nil else { return }
         // hudClearTask と同じ素朴な Task 形（@MainActor 捕捉を避ける）
@@ -763,6 +803,7 @@ struct ContentView: View {
         }
         currentFileName = item.name
         currentIdentity = item.identity
+        updateKeepAlivePlaybackTarget(item)
         HistoryStore.touch(
             identity: item.identity,
             name: item.name,
@@ -772,6 +813,29 @@ struct ContentView: View {
         player.play(url: item.url, startAt: resumePosition(for: item.identity))
         applyVF()
         noteUserActivity()
+    }
+
+    /// SMB再生中（一時停止含む）のHDDスリープ抑制対象を設定する。
+    /// ローカル再生では対象なし。identity から共有とフォルダを取り出す。
+    private func updateKeepAlivePlaybackTarget(_ item: PlaylistItem) {
+        guard !item.url.isFileURL,
+              let components = URLComponents(string: item.identity),
+              let host = components.host
+        else {
+            SMBKeepAlive.shared.setPlaybackTarget(nil)
+            return
+        }
+        let parts = components.path.split(separator: "/").map { String($0) }
+        guard parts.count >= 2 else {
+            SMBKeepAlive.shared.setPlaybackTarget(nil)
+            return
+        }
+        var config = SMBConfig.load()
+        config.host = host
+        let directoryPath = parts.dropFirst().dropLast().joined(separator: "/")
+        SMBKeepAlive.shared.setPlaybackTarget(
+            SMBKeepAlive.Target(
+                config: config, share: parts[0], directoryPath: directoryPath))
     }
 
     private func playNext() {
@@ -826,12 +890,11 @@ struct ContentView: View {
     }
 
     private func localSiblings(of url: URL) -> [PlaylistItem] {
-        let extensions: Set<String> = ["ts", "m2ts", "mts", "mp4", "mkv", "mov"]
         let directory = url.deletingLastPathComponent()
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
         else { return [] }
         return names
-            .filter { extensions.contains(($0 as NSString).pathExtension.lowercased()) }
+            .filter { VideoFile.isVideoFile(name: $0) }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             .prefix(500)
             .map { name in

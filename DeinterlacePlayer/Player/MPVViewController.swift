@@ -51,11 +51,10 @@ final class MPVViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        metalLayer.frame = view.bounds
-        metalLayer.contentsScale = UIScreen.main.nativeScale
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
         view.layer.addSublayer(metalLayer)
+        updateMetalLayerSize()
 
         setupMpv()
         if let url = playUrl {
@@ -65,7 +64,28 @@ final class MPVViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        metalLayer.frame = view.bounds
+        updateMetalLayerSize()
+    }
+
+    /// Metalレイヤーを現在のビューサイズへ追随させる。
+    /// frame だけ更新して drawableSize（ピクセルサイズ）が回転前のまま残ると、
+    /// 縦向きで再生開始→横向きで映像が引き伸ばされて崩れる。
+    /// bounds が確定するたびに contentsScale と drawableSize も合わせて更新する。
+    private func updateMetalLayerSize() {
+        let bounds = view.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        metalLayer.frame = bounds
+        let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        metalLayer.contentsScale = scale
+        let drawableSize = CGSize(
+            width: (bounds.width * scale).rounded(),
+            height: (bounds.height * scale).rounded()
+        )
+        // 1px以下の差では触らない（レイアウトのたびの再生成を避ける）
+        if abs(metalLayer.drawableSize.width - drawableSize.width) > 1
+            || abs(metalLayer.drawableSize.height - drawableSize.height) > 1 {
+            metalLayer.drawableSize = drawableSize
+        }
     }
 
     deinit {

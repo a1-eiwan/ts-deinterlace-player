@@ -53,6 +53,20 @@ struct SMBConfig {
     func identity(share: String, path: String) -> String {
         "smb://\(host)/\(share)/\(path)"
     }
+
+    /// AMSMB2 クライアント（ブラウズとキープアライブで共用）。
+    func makeManager() -> SMB2Manager? {
+        guard let url = URL(string: "smb://\(host)") else { return nil }
+        let credential: URLCredential
+        if user.isEmpty {
+            credential = URLCredential(
+                user: "guest", password: "", persistence: .forSession)
+        } else {
+            credential = URLCredential(
+                user: user, password: password, persistence: .forSession)
+        }
+        return SMB2Manager(url: url, credential: credential)
+    }
 }
 
 struct SMBEntry: Identifiable {
@@ -149,6 +163,10 @@ struct SMBBrowserView: View {
             if !config.host.isEmpty, client == nil {
                 Task { await connect() }
             }
+        }
+        .onDisappear {
+            // ブラウズ終了後は再生側の対象に任せる
+            SMBKeepAlive.shared.setBrowsingTarget(nil)
         }
     }
 
@@ -323,7 +341,9 @@ struct SMBBrowserView: View {
                     }
                 } label: {
                     HStack {
-                        Image(systemName: entry.isDirectory ? "folder.fill" : "film")
+                        Image(systemName: entry.isDirectory
+                            ? "folder.fill"
+                            : (VideoFile.isVideoFile(name: entry.name) ? "film" : "doc"))
                             .foregroundStyle(entry.isDirectory ? .yellow : .secondary)
                         Text(entry.name)
                             .lineLimit(2)
@@ -342,16 +362,7 @@ struct SMBBrowserView: View {
     // MARK: - 接続・一覧取得
 
     private func makeClient() -> SMB2Manager? {
-        guard let url = URL(string: "smb://\(config.host)") else { return nil }
-        let credential: URLCredential?
-        if config.user.isEmpty {
-            credential = URLCredential(
-                user: "guest", password: "", persistence: .forSession)
-        } else {
-            credential = URLCredential(
-                user: config.user, password: config.password, persistence: .forSession)
-        }
-        return SMB2Manager(url: url, credential: credential)
+        config.makeManager()
     }
 
     private func connect() async {
@@ -393,7 +404,11 @@ struct SMBBrowserView: View {
     }
 
     private func loadDirectory() async {
-        guard let client, connectedShare != nil else { return }
+        guard let client, let share = connectedShare else { return }
+        // ブラウズ中のHDDスリープ抑制対象を表示中フォルダに合わせる
+        SMBKeepAlive.shared.setBrowsingTarget(
+            SMBKeepAlive.Target(
+                config: config, share: share, directoryPath: currentPath))
         isLoading = true
         defer { isLoading = false }
         do {
@@ -421,8 +436,17 @@ struct SMBBrowserView: View {
 
     private func selectFile(_ entry: SMBEntry) {
         guard let share = connectedShare else { return }
-        // プレイリストは表示中フォルダのファイル列（検索・ソート適用後の表示順）
-        let files = displayedEntries.filter { !$0.isDirectory }
+        // プレイリストは表示中フォルダの動画ファイル列のみ
+        // （検索・ソート適用後の表示順。字幕・画像等へ遷移しない）。
+        // 動画以外を明示的にタップした場合はそのファイル単体で再生を試みる。
+        let files: [SMBEntry]
+        if VideoFile.isVideoFile(name: entry.name) {
+            files = displayedEntries.filter {
+                !$0.isDirectory && VideoFile.isVideoFile(name: $0.name)
+            }
+        } else {
+            files = [entry]
+        }
         var items: [PlaylistItem] = []
         var selectedIndex = 0
         for file in files {
@@ -444,6 +468,7 @@ struct SMBBrowserView: View {
     }
 
     private func disconnect() {
+        SMBKeepAlive.shared.setBrowsingTarget(nil)
         client = nil
         connectedShare = nil
         shares = []
