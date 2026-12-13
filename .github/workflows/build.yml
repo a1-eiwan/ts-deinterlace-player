@@ -45,6 +45,21 @@ jobs:
             2>&1 | tee /tmp/cilogs/build.log
           echo "scheme exit: ${PIPESTATUS[0]}" | tee -a /tmp/cilogs/build.log
 
+      # 失敗時に error: 行を実行サマリーへ出す（未認証でも読めるように）
+      - name: Show build errors in summary
+        if: failure()
+        run: |
+          {
+            echo "## Build errors (error: lines)"
+            echo '```'
+            grep -n "error:" /tmp/cilogs/build.log | head -n 50 || true
+            echo '```'
+            echo "## Build log tail (last 50 lines)"
+            echo '```'
+            tail -n 50 /tmp/cilogs/build.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Collect .app and package unsigned .ipa
         run: |
           mkdir -p artifacts Payload

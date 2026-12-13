@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// コントロールバーから開く自前パネルの種類
-enum ControlPanel {
+enum ControlPanel: Equatable {
     case deinterlace
     case speed
     case aspect
@@ -61,6 +61,11 @@ struct ContentView: View {
     /// iPhone 横向き（縦方向が compact）では映像を全画面にし、
     /// コントロールを下部にオーバーレイする。
     private var isLandscapePhone: Bool { verticalSizeClass == .compact }
+
+    /// ファイルピッカー/SMB/設定のいずれかが表示中か（自動非表示判定用）
+    private var anySheetShowing: Bool {
+        showingPicker || showingSMB || showingSettings
+    }
 
     var body: some View {
         // 縦・横でビュー構造を変えると SwiftUI が MPVViewController を
@@ -126,28 +131,7 @@ struct ContentView: View {
             .opacity(controlsVisible && !isLocked ? 1 : 0)
             .allowsHitTesting(controlsVisible && !isLocked)
 
-            // 自前パネル: バックドロップは GestureOverlay より上で
-            // 外側タップを吸収し、パネルだけを閉じる
-            // （コントロール表示トグルは発火させない）。
-            if let activePanel {
-                Color.black.opacity(0.35)
-                    .ignoresSafeArea()
-                    .onTapGesture { closePanel() }
-                    .transition(.opacity)
-
-                VStack(spacing: 0) {
-                    Spacer()
-                    HStack(spacing: 0) {
-                        panelCard(activePanel)
-                        Spacer()
-                    }
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, 16)
-                // コントロールバーの上に重ねる（横向きはバーが薄い分小さく）
-                .padding(.bottom, isLandscapePhone ? 118 : 168)
-                .transition(.opacity)
-            }
+            panelOverlay
 
             if let hudText {
                 Text(hudText)
@@ -212,13 +196,7 @@ struct ContentView: View {
                 suspendAutoHide()
             }
         }
-        .onChange(of: showingPicker) { _, showing in
-            if showing { suspendAutoHide() } else { noteUserActivity() }
-        }
-        .onChange(of: showingSMB) { _, showing in
-            if showing { suspendAutoHide() } else { noteUserActivity() }
-        }
-        .onChange(of: showingSettings) { _, showing in
+        .onChange(of: anySheetShowing) { _, showing in
             if showing { suspendAutoHide() } else { noteUserActivity() }
         }
         .onChange(of: isLocked) { _, locked in
@@ -424,6 +402,32 @@ struct ContentView: View {
 
     // MARK: - 自前パネル（Menu 代替）
 
+    /// パネルのオーバーレイ（バックドロップ＋カード）。
+    /// バックドロップは GestureOverlay より上で外側タップを吸収し、
+    /// パネルだけを閉じる（コントロール表示トグルは発火させない）。
+    @ViewBuilder
+    private var panelOverlay: some View {
+        if let panel = activePanel {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .onTapGesture { closePanel() }
+                .transition(.opacity)
+
+            VStack(spacing: 0) {
+                Spacer()
+                HStack(spacing: 0) {
+                    panelCard(panel)
+                    Spacer()
+                }
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 16)
+            // コントロールバーの上に重ねる（横向きはバーが薄い分小さく）
+            .padding(.bottom, isLandscapePhone ? 118 : 168)
+            .transition(.opacity)
+        }
+    }
+
     private func togglePanel(_ panel: ControlPanel) {
         withAnimation(.easeInOut(duration: 0.2)) {
             activePanel = activePanel == panel ? nil : panel
@@ -466,7 +470,7 @@ struct ContentView: View {
         }
         .frame(width: 280)
         .background(
-            Color(white: 0.12).opacity(0.95),
+            Color(red: 0.12, green: 0.12, blue: 0.12).opacity(0.95),
             in: RoundedRectangle(cornerRadius: 14)
         )
         .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
@@ -479,60 +483,75 @@ struct ContentView: View {
     private func panelRows(_ panel: ControlPanel) -> some View {
         switch panel {
         case .deinterlace:
-            ForEach(DeinterlaceMethod.allCases) { m in
-                panelRow(
-                    label: m.label,
-                    selected: m == method,
-                    disabled: !m.isAvailable
-                ) {
-                    // 方式と60/30を続けて触れるよう、選択しても閉じない
-                    method = m
-                    applyVF()
-                    showHUD("解除: \(m.label)")
-                }
-            }
-            Divider()
-                .padding(.vertical, 4)
-            panelRow(
-                label: "60fps（フィールド）",
-                selected: fieldRate,
-                disabled: method == .none
-            ) {
-                fieldRate = true
-                applyVF()
-                showHUD("60fps")
-            }
-            panelRow(
-                label: "30fps（フレーム）",
-                selected: !fieldRate,
-                disabled: method == .none
-            ) {
-                fieldRate = false
-                applyVF()
-                showHUD("30fps")
-            }
+            deinterlaceRows
         case .speed:
-            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
-                panelRow(
-                    label: String(format: "%.2g×", speed),
-                    selected: abs(player.speed - speed) < 0.01
-                ) {
-                    player.setSpeed(speed)
-                    showHUD(String(format: "%.2g倍速", speed))
-                    closePanel()
-                }
-            }
+            speedRows
         case .aspect:
-            ForEach(AspectMode.allCases) { mode in
-                panelRow(
-                    label: mode.label,
-                    selected: mode == aspectMode
-                ) {
-                    aspectMode = mode
-                    player.setAspect(mode)
-                    showHUD("表示: \(mode.label)")
-                    closePanel()
-                }
+            aspectRows
+        }
+    }
+
+    @ViewBuilder
+    private var deinterlaceRows: some View {
+        ForEach(DeinterlaceMethod.allCases) { m in
+            panelRow(
+                label: m.label,
+                selected: m == method,
+                disabled: !m.isAvailable
+            ) {
+                // 方式と60/30を続けて触れるよう、選択しても閉じない
+                method = m
+                applyVF()
+                showHUD("解除: \(m.label)")
+            }
+        }
+        Divider()
+            .padding(.vertical, 4)
+        panelRow(
+            label: "60fps（フィールド）",
+            selected: fieldRate,
+            disabled: method == .none
+        ) {
+            fieldRate = true
+            applyVF()
+            showHUD("60fps")
+        }
+        panelRow(
+            label: "30fps（フレーム）",
+            selected: !fieldRate,
+            disabled: method == .none
+        ) {
+            fieldRate = false
+            applyVF()
+            showHUD("30fps")
+        }
+    }
+
+    @ViewBuilder
+    private var speedRows: some View {
+        ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
+            panelRow(
+                label: String(format: "%.2g×", speed),
+                selected: abs(player.speed - speed) < 0.01
+            ) {
+                player.setSpeed(speed)
+                showHUD(String(format: "%.2g倍速", speed))
+                closePanel()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var aspectRows: some View {
+        ForEach(AspectMode.allCases) { mode in
+            panelRow(
+                label: mode.label,
+                selected: mode == aspectMode
+            ) {
+                aspectMode = mode
+                player.setAspect(mode)
+                showHUD("表示: \(mode.label)")
+                closePanel()
             }
         }
     }
@@ -555,7 +574,7 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(disabled ? .secondary : .primary)
+        .foregroundColor(disabled ? Color.gray : Color.white)
         .disabled(disabled)
     }
 
@@ -570,9 +589,7 @@ struct ContentView: View {
             && !player.isPaused
             && currentFileName != nil
             && activePanel == nil
-            && !showingPicker
-            && !showingSMB
-            && !showingSettings
+            && !anySheetShowing
             && !isScrubbing
     }
 
@@ -593,7 +610,8 @@ struct ContentView: View {
 
     private func ensureAutoHideTask() {
         guard autoHideTask == nil else { return }
-        autoHideTask = Task { @MainActor in
+        // hudClearTask と同じ素朴な Task 形（@MainActor 捕捉を避ける）
+        autoHideTask = Task {
             while !Task.isCancelled {
                 guard let deadline = autoHideDeadline else { break }
                 let remaining = deadline.timeIntervalSinceNow
